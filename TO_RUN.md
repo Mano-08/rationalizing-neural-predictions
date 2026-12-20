@@ -6,6 +6,57 @@ rationales; their Table 2), and our Limitations names both as open. This file
 lists the runs that add them, with the same models, seeds and protocol as the
 USR runs in the paper.
 
+## FEVER sessions longer than 12 hours (2026-12-21): v50, v56, v60, v61, v62
+
+Kaggle stops every session after 12 hours. Since 2026-12-21 a MultiRC/FEVER training run pauses
+10 hours after the start of the cell (`SESSION_HOURS - EVAL_RESERVE_HOURS` in `kaggle_run.py`).
+It saves its whole state to `runs/<run>/checkpoints/resume.pt`: both models, both optimizers,
+the position in the epoch, the best losses, patience and the random states. The session then
+ends normally, so Kaggle keeps its output. The next version continues exactly where it stopped:
+a run paused and resumed five times on the Mac gave the same losses and `results.json` as one
+uninterrupted run. `TIME_LIMIT_HOURS = 9.5` counts the training time of all parts together, so the
+protocol is the same as for seeds 1 and 2.
+
+Each session is now done in parts, all in the same notebook with the same DATASET, TRUNCATION and
+SEED:
+
+| # | DATASET | SEED | STAGES of part 1 | STAGES of part 2, 3, ... | save as |
+| --- | --- | --- | --- | --- | --- |
+| F3 | `"fever"` | 1 | `["setup", "query_only", ["a2r_dm_poe", "frozen_x_poe"], "probe", "pack"]` | `["setup", "restore", "query_only", ["a2r_dm_poe", "frozen_x_poe"], "probe", "pack"]` | `results/results_v50` |
+| F3 | `"fever"` | 2 | same as above | same as above | `results/results_v56` |
+| F1 | `"fever"` | 3 | `["setup", ["a2r_dm", "ni_dm"], "probe", "pack"]` | `["setup", "restore", ["a2r_dm", "ni_dm"], "probe", "pack"]` | `results/results_v60` |
+| F2 | `"fever"` | 3 | `["setup", ["released_dm", "frozen_dm"], "probe", "pack"]` | `["setup", "restore", ["released_dm", "frozen_dm"], "probe", "pack"]` | `results/results_v61` |
+| F3 | `"fever"` | 3 | as F3 seed 1 | as F3 seed 1 | `results/results_v62` |
+
+1. **Part 1:** run the session as before (Save Version -> Save & Run All). It ends after about
+   10-10.5 hours. If a run had to pause, the end of the output says
+   `NOT FINISHED, paused for the next session: ...`.
+   If it does not, the session is complete: save its `results.tar.gz` as before.
+2. **Part 2:** in the same notebook, Add Input -> Your Work -> this notebook -> the version of
+   part 1 (its output). If the notebook does not list itself, use Copy & Edit and attach the
+   original's output to the copy. Attach only the latest part: `restore` stops if it finds two
+   copies of a run. Then set the STAGES of part 2 and Save & Run All. `restore` copies the runs of
+   this DATASET and SEED, the query-only model, the probes and the logs into `runs/`:
+   - paused runs continue from `resume.pt`;
+   - runs trained but not evaluated are only evaluated;
+   - finished runs are skipped.
+3. Repeat part 2, attaching the newest part each time, until the output ends with
+   `All runs of this session are finished: results.tar.gz holds the complete results`.
+   Two parts should be enough in every case.
+4. Download `results.tar.gz` of the **last** part only and save it as `results/results_vNN`. It
+   holds every run of the session: results, probes, the full `metrics.json` of all parts and the
+   config. The archives of earlier parts are incomplete; do not save them as `results_vNN`.
+
+The output of a part with paused runs is about 7-8 GB (`resume.pt` is about 2.6 GB per fine-tuned
+run; Kaggle allows 20 GB). `resume.pt` is deleted once its run is evaluated.
+
+**Sessions that are still running now** were started with the old code and have no `resume.pt`.
+Kaggle stops them at 12 hours. Then open each version's Output tab:
+- If it has a `runs/` folder, use it as part 1: attach it and run part 2. Runs that reached the
+  9.5-hour limit are only evaluated, the FEVER query-only model is reused, and runs stopped in
+  the middle of training start again.
+- If there is no output, start again from part 1.
+
 ## Round 4 (planned 2026-11-26): Hotel Reviews
 
 A second dataset of long reviews, after HateXplain (short posts) showed no label

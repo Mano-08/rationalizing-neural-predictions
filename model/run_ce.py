@@ -1,6 +1,7 @@
 import json
 import os
 import random
+import sys
 import time
 from argparse import ArgumentParser
 
@@ -78,6 +79,11 @@ def parse_args():
     parser.add_argument('--random_selection', action = "store_true")
     # Stop training after this many hours and evaluate the best checkpoint so far
     parser.add_argument('--time_limit_hours', type = float, default = None)
+    # Pause training at this time (Unix seconds): save everything to
+    # checkpoints/resume.pt and exit with code PAUSED, without evaluating. A later
+    # call with the same --save_path continues from there; the time limit counts the
+    # training time of all calls together
+    parser.add_argument('--pause_at', type = float, default = None)
     # Generator: "joint" encodes query and document together (BERT-A2R);
     # "pairwise" is a frozen BERT that encodes the query with each sentence
     # on its own and trains only its two linear layers
@@ -165,7 +171,7 @@ def main(args):
                 with open(os.path.join(args.poe_probs, f"query_probs_{split}.json")) as f:
                     poe[split] = json.load(f)
 
-        train(
+        paused = train(
             bb_model = bb_model,
             bb_optimizer = bb_optimizer,
             rp_model = rp_model,
@@ -185,7 +191,14 @@ def main(args):
             document_attention = args.document_attention,
             sep_token_id = tokenizer.sep_token_id,
             poe = poe,
+            pause_at = args.pause_at,
         )
+        if paused:
+            print(f"Paused; state saved to {os.path.join(checkpoint_dir, RESUME_FILE)}. Run again with the same --save_path to continue")
+            sys.exit(PAUSED)
+        # training is over (patience, time limit or last epoch): only the evaluation is left
+        with open(os.path.join(checkpoint_dir, "training_done.json"), "w") as f:
+            json.dump({"done": True}, f)
 
     if args.evaluate:
         test_loader = DataLoaderFactory(
@@ -217,6 +230,9 @@ def main(args):
             document_attention = args.document_attention,
             sep_token_id = tokenizer.sep_token_id
         )
+        # the run is finished: the resume state (about 2.6 GB) is no longer needed
+        if os.path.exists(os.path.join(checkpoint_dir, RESUME_FILE)) and os.path.exists(os.path.join(args.save_path, "results.json")):
+            os.remove(os.path.join(checkpoint_dir, RESUME_FILE))
 
 def train(
     bb_model,
@@ -238,7 +254,9 @@ def train(
     document_attention = False,
     sep_token_id = None,
     poe = None,
+    pause_at = None,
     ):
+    # returns True if training was paused at pause_at (state in checkpoints/resume.pt)
 
     start_time = time.time()
     out_of_time = False
@@ -260,15 +278,65 @@ def train(
         metrics = []
         patience_left = patience
 
+        # continue a paused run
+        start_epoch, skip_batches, resume = 0, 0, None
+        resume_path = os.path.join(checkpoint_dir, RESUME_FILE)
+        if os.path.exists(resume_path):
+            resume = torch.load(resume_path, map_location = "cpu", weights_only = False)
+            bb_model.load_state_dict(resume["bb_model"])
+            rp_model.load_state_dict(resume["rp_model"])
+            bb_optimizer.load_state_dict(resume["bb_optimizer"])
+            rp_optimizer.load_state_dict(resume["rp_optimizer"])
+            (bb_running_train_loss, rp_running_train_loss, running_train_replace_ratio, bb_best_train_loss, rp_best_train_loss,
+             bb_best_valid_loss, rp_best_valid_loss, global_step, metrics, patience_left) = (resume[key] for key in RESUME_KEYS)
+            start_epoch, skip_batches = resume["epoch"], resume["batch"]
+            start_time = time.time() - resume["training_seconds"]
+            pb.update(global_step)
+            pb.write(f"Resuming from {resume_path}: epoch {start_epoch + 1}, batch {skip_batches}, step {global_step}, "
+                     f"{resume['training_seconds'] / 3600:.2f} h of training so far (pause {resume['pauses'] + 1})")
+
         # training loop
         bb_model.train()
         rp_model.train()
-        for epoch in range(num_epochs):
-            for batch in train_loader:
+        for epoch in range(start_epoch, num_epochs):
+            # the batch order of an epoch is drawn from the random state at its start;
+            # a resumed epoch draws it again from the saved state and skips the batches done
+            if resume is not None and epoch == start_epoch:
+                set_rng_state(resume["epoch_rng"])
+                epoch_rng = resume["epoch_rng"]
+            else:
+                epoch_rng = get_rng_state()
+            for batch_index, batch in enumerate(train_loader):
+
+                if batch_index < skip_batches and epoch == start_epoch:
+                    continue
+                if resume is not None and epoch == start_epoch and batch_index == skip_batches:
+                    # back to the random state of the moment of the pause
+                    set_rng_state(resume["rng"])
+                    if hasattr(rationale_extractor, "rng"):
+                        rationale_extractor.rng.bit_generator.state = resume["noise_rng"]
 
                 if patience_left == 0:
                     pb.write("Patience is 0, early stopping")
                     break
+
+                if pause_at is not None and time.time() > pause_at:
+                    values = (bb_running_train_loss, rp_running_train_loss, running_train_replace_ratio, bb_best_train_loss, rp_best_train_loss,
+                              bb_best_valid_loss, rp_best_valid_loss, global_step, metrics, patience_left)
+                    state = dict(zip(RESUME_KEYS, values))
+                    state.update(bb_model = bb_model.state_dict(), rp_model = rp_model.state_dict(),
+                                 bb_optimizer = bb_optimizer.state_dict(), rp_optimizer = rp_optimizer.state_dict(),
+                                 epoch = epoch, batch = batch_index, training_seconds = time.time() - start_time,
+                                 epoch_rng = epoch_rng, rng = get_rng_state(),
+                                 noise_rng = rationale_extractor.rng.bit_generator.state if hasattr(rationale_extractor, "rng") else None,
+                                 pauses = resume["pauses"] + 1 if resume is not None else 0)
+                    # written under another name first, so that a cut-off write leaves the old state
+                    torch.save(state, resume_path + ".tmp")
+                    os.replace(resume_path + ".tmp", resume_path)
+                    metrics_save(metrics, checkpoint_dir)
+                    pb.write(f"Pausing at epoch {epoch + 1}, batch {batch_index}, step {global_step}, "
+                             f"after {state['training_seconds'] / 3600:.2f} h of training")
+                    return True
 
                 if time_limit_hours is not None and time.time() - start_time > time_limit_hours * 3600:
                     pb.write(f"Time limit of {time_limit_hours} h reached, stopping training")
@@ -426,6 +494,8 @@ def train(
             if patience_left == 0 or out_of_time:
                 break
 
+    return False
+
 # In Progress
 def evaluate(
     bb_model,
@@ -571,6 +641,26 @@ def evaluate(
 def save_results(results, result_path):
     with open(os.path.join(result_path, "results.json"), "w") as f:
         json.dump(results, f)
+
+
+# exit code of a paused run, and the file that holds its state
+PAUSED = 75
+RESUME_FILE = "resume.pt"
+RESUME_KEYS = ["bb_running_train_loss", "rp_running_train_loss", "running_train_replace_ratio", "bb_best_train_loss", "rp_best_train_loss",
+               "bb_best_valid_loss", "rp_best_valid_loss", "global_step", "metrics", "patience_left"]
+
+
+def get_rng_state():
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+
+
+def set_rng_state(state):
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if state["cuda"] is not None and torch.cuda.is_available() and len(state["cuda"]) == torch.cuda.device_count():
+        torch.cuda.set_rng_state_all(state["cuda"])
 
 
 def set_seed(seed):

@@ -65,6 +65,10 @@
 #   a2r_dm_poe, frozen_dm_poe, frozen_x_poe  generator trained as a product of
 #             experts with the query-only model (--poe_probs)
 #   smoke_r3  each round-3 option on small subsets (minutes)
+#   restore   (MultiRC/FEVER) continue a session that did not finish: copies the runs of this
+#             DATASET and SEED, the query-only model, probes and logs from the attached output of
+#             the previous version (Add Input). Paused runs continue from their saved state, runs
+#             trained but not evaluated are evaluated, finished runs are skipped. See TO_RUN.md
 # DATASET = "hatexplain" runs HateXplain (GenSPP split) through run_words.py
 # with the USR stages (a2r, ni, frozen, probe, pack); "setup" downloads and
 # prepares it. Selection rate HX_SPARSITY, special tokens never selected,
@@ -100,6 +104,15 @@ WINDOW = 1             # rank tokens by attention averaged over this many tokens
 DATASET = "usr"        # "usr" (USR Movie Review), "multirc", "fever", "hatexplain" or a key of HOTEL
 TIME_LIMIT_HOURS = 9.5 # stop training after this long and evaluate the best checkpoint, so that a run
                        # fits into a 12-hour Kaggle session (USR runs since round 2, MultiRC/FEVER always)
+# MultiRC/FEVER sessions that do not fit into one Kaggle session (added 2026-12-21): training pauses
+# EVAL_RESERVE_HOURS before SESSION_HOURS after the start of this cell, saves its full state
+# (runs/<run>/checkpoints/resume.pt) and the session ends normally, so that Kaggle keeps its output.
+# The next version of the notebook, with that output attached (Add Input) and "restore" as its
+# first stage, continues where it stopped. TIME_LIMIT_HOURS counts the training time of all
+# sessions together, so a run split over sessions stops where it would have stopped in one
+SESSION_HOURS = 11.5
+EVAL_RESERVE_HOURS = 1.5
+SESSION_START = time.time()
 
 # Round 2 (2026-11-23), fixed before any run: DR sets the predictor's learning
 # rate to the selection rate times the generator's (Liu et al., 2023): 0.2 x 2e-5;
@@ -187,6 +200,9 @@ INPUTS = "/kaggle/input"
 
 # device and log file of the parallel run a thread belongs to
 _parallel = threading.local()
+# exit code of run_ce.py when it paused (PAUSED in run_ce.py), and the runs paused in this session
+CE_PAUSED = 75
+PAUSED_RUNS = []
 
 
 def is_ce():
@@ -281,7 +297,7 @@ def run_name(name):
     return name + ("_tail" if TRUNCATION == "left" else "") + (f"_w{window()}" if window() > 1 else "") + f"_seed{SEED}"
 
 
-def sh(*command, cwd = None):
+def sh(*command, cwd = None, ok_codes = (0,)):
     # runs a command and streams its output into the notebook, or into the
     # log file when it belongs to a parallel run
     output = getattr(_parallel, "log", None) or sys.stdout
@@ -293,12 +309,13 @@ def sh(*command, cwd = None):
     for chunk in iter(lambda: process.stdout.read1(4096), b""):
         output.write(chunk.decode(errors = "replace"))
         output.flush()
-    if process.wait() != 0:
+    if process.wait() not in ok_codes:
         raise RuntimeError(f"Command failed with exit code {process.returncode}: {' '.join(command)}")
+    return process.returncode
 
 
-def python(script, *args):
-    sh(sys.executable, script, *args, cwd = os.path.join(REPO, "model"))
+def python(script, *args, ok_codes = (0,)):
+    return sh(sys.executable, script, *args, cwd = os.path.join(REPO, "model"), ok_codes = ok_codes)
 
 
 def need(path, stage):
@@ -329,9 +346,36 @@ def ce_train_run(name, *args):
         print("Note: TRUNCATION and WINDOW do not apply to MultiRC/FEVER and are ignored")
     settings = CE[DATASET]
     print(f"== {name}")
-    python("run_ce.py", "--train", "--evaluate", *ce_common(), "--num_epochs", settings["epochs"],
-           "--patience", settings["patience"], "--validations_per_epoch", 1, "--time_limit_hours", TIME_LIMIT_HOURS,
-           "--save_path", save_path, *args)
+    pause_at = SESSION_START + (SESSION_HOURS - EVAL_RESERVE_HOURS) * 3600
+    if ce_training_done(save_path):
+        print(f"== {name}: training is finished, evaluating only")
+        python("run_ce.py", "--evaluate", *ce_common(), "--save_path", save_path, *args)
+        return
+    if os.path.exists(os.path.join(save_path, "checkpoints", "resume.pt")):
+        print(f"== {name}: continuing from its saved state")
+    code = python("run_ce.py", "--train", "--evaluate", *ce_common(), "--num_epochs", settings["epochs"],
+                  "--patience", settings["patience"], "--validations_per_epoch", 1, "--time_limit_hours", TIME_LIMIT_HOURS,
+                  "--pause_at", pause_at, "--save_path", save_path, *args, ok_codes = (0, CE_PAUSED))
+    if code == CE_PAUSED:
+        PAUSED_RUNS.append(name)
+        print(f"== {name} PAUSED (session time is up); continue it in the next session (TO_RUN.md)")
+
+
+def ce_training_done(save_path):
+    # trained but not evaluated (a session cut off during the evaluation). Runs before
+    # 2026-12-21 have no training_done.json: their training stopped by patience or the
+    # time limit if the last entry of metrics.json says so
+    checkpoints = os.path.join(save_path, "checkpoints")
+    if os.path.exists(os.path.join(checkpoints, "resume.pt")) or not os.path.exists(os.path.join(checkpoints, "bb_model.pt")):
+        return False
+    if os.path.exists(os.path.join(checkpoints, "training_done.json")):
+        return True
+    try:
+        with open(os.path.join(checkpoints, "metrics.json")) as f:
+            last = json.load(f)[-1]
+    except (OSError, ValueError, IndexError):
+        return False
+    return bool(last.get("stopped_by_time_limit")) or last.get("patience_left") == 0
 
 
 def not_for_ce(stage):
@@ -767,11 +811,65 @@ def ce_generator_options(run_path):
     return []
 
 
+def stage_restore():
+    # first stage of a session that continues an earlier one: copies that session's
+    # runs of this DATASET and SEED (finished or paused), its query-only model and its
+    # logs from the attached output (Add Input) into runs/, where the stages find them
+    ce_only("restore")
+    wanted = lambda name: (name.startswith(f"{DATASET}_") and name.endswith(f"_seed{SEED}") and "smoke" not in name) \
+        or name == f"{DATASET}_query_only"
+    found = {}
+    for runs_dir in sorted(glob.glob(os.path.join(INPUTS, "**", "runs"), recursive = True)):
+        for path in sorted(glob.glob(os.path.join(runs_dir, "*"))):
+            name = os.path.basename(path)
+            if wanted(name) and os.path.isdir(path):
+                found.setdefault(name, []).append(path)
+    if not found:
+        raise RuntimeError(f"No {DATASET} seed-{SEED} runs under {INPUTS}: attach the output of the earlier session with Add Input")
+    if all(name == f"{DATASET}_query_only" for name in found):
+        print(f"Note: only the query-only model was found under {INPUTS}, no seed-{SEED} run: the runs start from the beginning")
+    twice = {name: paths for name, paths in found.items() if len(paths) > 1}
+    if twice:
+        raise RuntimeError("Attach the output of only the latest session; found more than one copy of " + ", ".join(twice))
+    for name, (path, ) in sorted(found.items()):
+        target = os.path.join(OUT, name)
+        if os.path.exists(target):
+            print(f"== {name} is already in {OUT}, not copied")
+            continue
+        state = "finished" if os.path.exists(os.path.join(path, "results.json")) else \
+            "paused" if os.path.exists(os.path.join(path, "checkpoints", "resume.pt")) else \
+            "trained, to be evaluated" if ce_training_done(path) else "copied"
+        print(f"== restore {name} ({state}) from {path}", flush = True)
+        shutil.copytree(path, target, symlinks = True)
+        if state == "copied" and name != f"{DATASET}_query_only":
+            print(f"   Note: {name} has neither results.json nor resume.pt; its training starts again from the beginning")
+            shutil.rmtree(target)
+    # probes of runs finished earlier (without their link to the checkpoints), so they are not run again
+    for path in sorted(glob.glob(os.path.join(INPUTS, "**", "runs", "probe", "*", "results.json"), recursive = True)):
+        probe_dir = os.path.dirname(path)
+        target = os.path.join(OUT, "probe", os.path.basename(probe_dir))
+        if wanted(os.path.basename(probe_dir).split("__")[0]) and not os.path.exists(target):
+            shutil.copytree(probe_dir, target, ignore = shutil.ignore_patterns("checkpoints"))
+    # earlier logs, so that the logs of a run stay complete
+    for log in glob.glob(os.path.join(INPUTS, "**", "runs", "logs", "*.log"), recursive = True):
+        os.makedirs(os.path.join(OUT, "logs"), exist_ok = True)
+        target = os.path.join(OUT, "logs", os.path.basename(log))
+        if not os.path.exists(target):
+            shutil.copy(log, target)
+
+
 def ce_probe():
     # random-selection control for every run of this dataset; needs the
     # checkpoints, so it runs in the session that trained the models
     runs = {name: path for name, path in find_runs().items() if name.startswith(DATASET + "_") and "smoke" not in name}
+    # a paused run has checkpoints but is not finished: it is probed in the session that finishes it
+    unfinished = sorted(name for name, path in runs.items() if not os.path.exists(os.path.join(path, "results.json")))
+    for name in unfinished:
+        print(f"== {name} is not finished yet, not probed in this session")
+        del runs[name]
     if len(runs) == 0:
+        if unfinished:
+            return
         raise RuntimeError(f"No trained {DATASET} runs in {OUT}")
     rows = []
     for name, run_path in sorted(runs.items()):
@@ -964,6 +1062,12 @@ def run(*stages):
                 globals()[f"stage_{name}"]()
             finally:
                 _parallel.window = None
+    if PAUSED_RUNS:
+        print("\n==== NOT FINISHED, paused for the next session: " + ", ".join(sorted(set(PAUSED_RUNS))))
+        print("     Next version: attach this version's output (Add Input), put \"restore\" first in STAGES")
+        print("     (after \"setup\") and keep the rest as it is. results.tar.gz of this session is incomplete")
+    elif any(stage == "restore" for stage in stages):
+        print("\n==== All runs of this session are finished: results.tar.gz holds the complete results")
 
 
 if __name__ == "__main__":
