@@ -77,6 +77,15 @@
 # "hotel_cleanliness" (clean split) or "hotel_location_std" (split of the
 # literature) runs one aspect of Hotel Reviews in the same way (HOTEL settings);
 # run names start with the dataset (hotel_location_frozen_w5_e30_seed1).
+# Round 5 (TO_RUN.md):
+#   MultiRC/FEVER: the generator of frozen_x with a public relevance model as its encoder
+#   rel_frozen  the encoder stays frozen, only the two linear layers are trained
+#   rel_tuned   the same generator with the encoder fine-tuned: does freezing matter?
+#   rel_untrained  sentences ranked by the relevance model's own score, never trained
+#   HateXplain:
+#   frozen_lr   frozen generator, its two linear layers trained at FROZEN_LR
+#   smoke_r5  each round-5 option on small subsets (minutes)
+#   probe     also ranks the sentences of rel_frozen runs by the model's own score ("relevance")
 # A stage name may end in @wN to use WINDOW = N for that stage only, e.g.
 #     STAGES = ["setup", ["released", "frozen@w5"], "probe", "pack"]
 
@@ -163,6 +172,24 @@ HOTEL_PROBES = {"random": ["--selection_method", "random", "--mask_special_token
 # seed of the query-only model of every PoE run, so that all seeds share it
 QUERY_ONLY_SEED = 1
 
+# Round 5 (2026-12-24), fixed before any run. MultiRC/FEVER, chosen on training and
+# validation data (results/pilot_2026-12-24): the encoder of the pairwise generator is a
+# public relevance model (22.7M parameters, trained on MS MARCO web search, not on
+# MultiRC or FEVER), pinned to one version. With a frozen encoder, some seeds need about
+# 1,000 updates at 1e-3 to rank relevant sentences first instead of last, so the two linear
+# layers learn at REL_HEAD_LR in all three stages. The encoder of rel_tuned learns at 2e-5,
+# like every other fine-tuned encoder, so that rel_frozen and rel_tuned differ in
+# --freeze_encoder_bb only
+REL_ENCODER = "cross-encoder/ms-marco-MiniLM-L6-v2"
+REL_REVISION = "233902d25c440f23af6f7d6e94d2946bac0bee0a"
+REL_HEAD_LR = 1e-3
+# HateXplain: at 2e-5 the frozen generator needs about 20,000 updates to converge, but its
+# runs stopped after 7-12 epochs (4,718-8,088 updates) because the predictor had stopped
+# improving (results_v64-v66). At 1e-3 it converges within 750-1,500 updates (674 per epoch).
+# Chosen by the loss on held-out training posts; the pilot also measured F1 on the test
+# posts, where both rates end at the same average once converged
+FROZEN_LR = 1e-3
+
 # MultiRC/FEVER: noise level of Storek et al. (2023) for the dataset; epochs,
 # patience and one validation per epoch as in our USR runs (run_words.py)
 CE = {
@@ -185,7 +212,8 @@ STATUS_EVERY = 300
 # stages that are one independent training run and may run in parallel
 PARALLEL_STAGES = ["ni", "released", "a2r", "exp", "cos", "closed", "full", "judge", "frozen", "frozen_ni", "frozen_en", "frozen_closed",
                    "dr", "vicinal", "ni_coupled", "a2r_coupled", "frozen_x",
-                   "a2r_dm", "ni_dm", "released_dm", "frozen_dm", "a2r_dm_poe", "frozen_dm_poe", "frozen_x_poe"]
+                   "a2r_dm", "ni_dm", "released_dm", "frozen_dm", "a2r_dm_poe", "frozen_dm_poe", "frozen_x_poe",
+                   "rel_frozen", "rel_tuned", "rel_untrained", "frozen_lr"]
 
 # probe stage: name -> options of run_words.py --evaluate
 PROBES = {
@@ -711,6 +739,51 @@ def stage_frozen_x_poe():
     ce_train_run("frozen_x_poe", "--generator", "pairwise", "--freeze_encoder_bb", *poe_options())
 
 
+# Round 5: a public relevance model as the encoder of the pairwise generator
+def rel_options():
+    return ["--generator", "pairwise", "--pair_encoder", REL_ENCODER, "--pair_revision", REL_REVISION, "--bb_head_lr", REL_HEAD_LR]
+
+
+def stage_rel_frozen():
+    ce_only("rel_frozen")
+    ce_train_run("rel_frozen", *rel_options(), "--freeze_encoder_bb")
+
+
+def stage_rel_tuned():
+    ce_only("rel_tuned")
+    ce_train_run("rel_tuned", *rel_options())
+
+
+def stage_rel_untrained():
+    ce_only("rel_untrained")
+    ce_train_run("rel_untrained", *rel_options(), "--freeze_encoder_bb", "--pair_scorer", "relevance")
+
+
+def stage_frozen_lr():
+    # stage_frozen with a higher learning rate for the generator's two linear layers
+    not_for_ce("frozen_lr")
+    train_run("frozen_lr", "--freeze_encoder_bb", "--bb_lr", FROZEN_LR)
+
+
+def stage_smoke_r5():
+    # each round-5 option on small subsets for one epoch (minutes); "smoke"
+    # runs are ignored by probe and pack
+    subsets = ["--train_subset", 400, "--valid_subset", 100, "--test_subset", 100, "--num_epochs", 1]
+    if is_ce():
+        need(os.path.join(data_path(), "word_statistics", "train_replacement_probs.pkl"), "setup")
+        for name, options in [("rel_frozen", ["--freeze_encoder_bb"]), ("rel_tuned", []),
+                              ("rel_untrained", ["--freeze_encoder_bb", "--pair_scorer", "relevance"])]:
+            print(f"== smoke {name}", flush = True)
+            python("run_ce.py", "--train", "--evaluate", *ce_common(), *subsets, "--patience", 2, "--validations_per_epoch", 1,
+                   *rel_options(), *options, "--save_path", os.path.join(OUT, f"smoke_{DATASET}_{name}"))
+        return
+    need(stats_path("train_replacement_probs.pkl"), "setup")
+    for name, options in [("frozen_lr", []), ("frozen_lr_w3", ["--selection_window", 3])]:
+        print(f"== smoke {name}", flush = True)
+        python("run_words.py", "--train", "--evaluate", *common(), *subsets, "--freeze_encoder_bb", "--bb_lr", FROZEN_LR, *options,
+               "--save_path", os.path.join(OUT, f"smoke_{DATASET}_{name}"))
+
+
 def stage_smoke_r3():
     # each round-3 option on small subsets for one epoch (minutes); "smoke"
     # runs are ignored by probe and pack
@@ -777,6 +850,9 @@ def find_runs():
     for bb_path in here + attached:
         run_path = os.path.dirname(os.path.dirname(bb_path))
         name = os.path.basename(run_path)
+        if "__" in name:
+            # a probe of an attached session (<run>__<probe>, with a link to the run's checkpoints), not a run
+            continue
         if os.path.exists(os.path.join(run_path, "checkpoints", "rp_model.pt")) and "control_random" not in name and "smoke" not in name:
             runs.setdefault(name, run_path)
     return runs
@@ -805,10 +881,30 @@ def ce_generator_options(run_path):
     with open(config_path) as f:
         config = json.load(f)
     if config.get("generator", "joint") == "pairwise":
-        return ["--generator", "pairwise", "--pair_max_length", config.get("pair_max_length", 128)]
+        options = ["--generator", "pairwise", "--pair_max_length", config.get("pair_max_length", 128)]
+        if config.get("freeze_encoder_bb"):
+            options.append("--freeze_encoder_bb")
+        for key in ["pair_encoder", "pair_revision", "pair_scorer"]:
+            if config.get(key) is not None:
+                options += [f"--{key}", config[key]]
+        return options
     if config.get("document_attention"):
         return ["--document_attention"]
     return []
+
+
+def ce_probes(run_path):
+    # evaluation-only settings of a finished run: random selection for every run. A frozen
+    # relevance encoder is still the public model, so its own score can rank the sentences too:
+    # what training the ranking added
+    probes = {"random": ["--random_selection"]}
+    config_path = os.path.join(run_path, "config.json")
+    if os.path.exists(config_path):
+        with open(config_path) as f:
+            config = json.load(f)
+        if config.get("pair_encoder") and config.get("freeze_encoder_bb") and config.get("pair_scorer") == "trained":
+            probes["relevance"] = ["--pair_scorer", "relevance"]
+    return probes
 
 
 def stage_restore():
@@ -859,8 +955,8 @@ def stage_restore():
 
 
 def ce_probe():
-    # random-selection control for every run of this dataset; needs the
-    # checkpoints, so it runs in the session that trained the models
+    # evaluation-only controls (ce_probes) for every run of this dataset; needs
+    # the checkpoints, so it runs in the session that trained the models
     runs = {name: path for name, path in find_runs().items() if name.startswith(DATASET + "_") and "smoke" not in name}
     # a paused run has checkpoints but is not finished: it is probed in the session that finishes it
     unfinished = sorted(name for name, path in runs.items() if not os.path.exists(os.path.join(path, "results.json")))
@@ -873,8 +969,7 @@ def ce_probe():
         raise RuntimeError(f"No trained {DATASET} runs in {OUT}")
     rows = []
     for name, run_path in sorted(runs.items()):
-        probes = {"random": ["--random_selection"]}
-        for probe, options in probes.items():
+        for probe, options in ce_probes(run_path).items():
             target = os.path.join(OUT, "probe", f"{name}__{probe}")
             if not os.path.exists(os.path.join(target, "results.json")):
                 os.makedirs(target, exist_ok = True)

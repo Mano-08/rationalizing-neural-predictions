@@ -6,6 +6,73 @@ rationales; their Table 2), and our Limitations names both as open. This file
 lists the runs that add them, with the same models, seeds and protocol as the
 USR runs in the paper.
 
+## Round 5 (planned 2026-12-24): a selector that already knows relevance; HateXplain trained to convergence
+
+| # | Experiment | Stages | What it tests |
+| --- | --- | --- | --- |
+| 1 | MultiRC, FEVER: the generator of `frozen_x` with a public relevance model as its encoder instead of BERT (`cross-encoder/ms-marco-MiniLM-L6-v2`, trained on MS MARCO web search, not on MultiRC or FEVER) | `rel_frozen`: encoder frozen. `rel_tuned`: the same, encoder fine-tuned. `rel_untrained`: sentences ranked by the model's own score, the ranking is never trained | whether a selector that knows relevance finds the evidence, and whether it must be frozen to keep that knowledge |
+| 2 | HateXplain: the frozen generator with learning rate 1e-3 instead of 2e-5 | `frozen_lr`, `frozen_lr@w3` | FG and FG+PS trained to convergence |
+
+**Why experiment 1.** On MultiRC and FEVER, no trained generator of the paper beats BM25. In a pilot
+on 2,000 validation documents (F1, MultiRC / FEVER), the first 20% of the sentences gave 25.1 / 39.0,
+BM25 52.6 / 50.9, the relevance model's own score 55.1 / 55.3, and the frozen generator on top of it
+54-55 / 57-58 in every seed. The pilot did not include `rel_tuned`, which decides the claim: if it
+falls clearly below `rel_frozen`, freezing protects what the encoder knows; if both are equal, the
+encoder matters and freezing does not. "Clearly", fixed before any run: lower test F1 in all three
+seeds, each time with a 95% interval (paired bootstrap, as in the paper) that excludes zero. The two
+datasets are judged separately. The relevance labels of MS MARCO are extra supervision that the
+other models do not have, so the paper has to say so and report the untrained score next to the
+trained one.
+
+**Why experiment 2.** At 2e-5 the frozen generator needs about 20,000 updates, but its runs stopped
+after 4,718-8,088 because the predictor had stopped improving (results_v64-v66). At 1e-3 it converges
+within 750-1,500 updates. The rate was chosen by the loss on held-out training posts. The pilot also
+measured F1 on the test posts: about 39 at either rate once converged, against 34.0 for FG in the paper.
+
+Settings, fixed before any run: the two linear layers of the generator learn at 1e-3 in all `rel_*`
+stages, the encoder of `rel_tuned` at 2e-5 like every other fine-tuned encoder, and everything else is
+as in `frozen_x`. `rel_frozen` and `rel_tuned` therefore differ in freezing only. HateXplain is as in
+H4-H6 except for the learning rate. The `probe` stage also evaluates every `rel_frozen` run with the
+model's own score (`..__relevance`), so FEVER needs no `rel_untrained` run.
+
+**Before the first session: commit, push to `ani` and paste the new `kaggle_run.py` into the notebook cell.**
+
+### Session 0d: check (under 1 hour, first)
+
+Main cell: `STAGES = ["setup", "smoke_r5"]`, `SEED = 1`, `BATCH = 16`, `DATASET = "multirc"`,
+`TRUNCATION = "right"`. Then two more cells:
+
+```python
+DATASET = "fever"; run("setup", "smoke_r5")
+DATASET = "hatexplain"; run("setup", "smoke_r5")
+```
+
+Expected: all 8 smoke runs (3 + 3 + 2) end with test metrics and no error. **Delete the two extra
+cells afterwards.** Nothing to download.
+
+### Sessions (after 0d, in any order)
+
+`BATCH = 16`, `TRUNCATION = "right"` everywhere. GPU T4 x2, Internet on, Save Version -> Save & Run All.
+
+| # | DATASET | SEED | STAGES | est. time | save as |
+| --- | --- | --- | --- | --- | --- |
+| M3 | `"multirc"` | 1 | `["setup", ["rel_frozen", "rel_tuned"], "rel_untrained", "probe", "pack"]` | 3-5 h | `results/results_v67` |
+| M3 | `"multirc"` | 2 | same as above | 3-5 h | `results/results_v68` |
+| M3 | `"multirc"` | 3 | same as above | 3-5 h | `results/results_v69` |
+| H7 | `"hatexplain"` | 1 | `["setup", ["frozen_lr", "frozen_lr@w3"], "probe", "pack"]` | under 1 h | `results/results_v70` |
+| H8 | `"hatexplain"` | 2 | same as H7 | under 1 h | `results/results_v71` |
+| H9 | `"hatexplain"` | 3 | same as H7 | under 1 h | `results/results_v72` |
+| F5 | `"fever"` | 1 | `["setup", ["rel_frozen", "rel_tuned"], "probe", "pack"]` | up to 11 h | `results/results_v73` |
+| F5 | `"fever"` | 2 | same as above | up to 11 h | `results/results_v74` |
+| F5 | `"fever"` | 3 | same as above | up to 11 h | `results/results_v75` |
+
+All nine are needed. If GPU time is short, run M3 and H7-H9 first. If an F5 session ends with
+`NOT FINISHED, paused for the next session`, continue it as described below (attach the output, put
+`"restore"` after `"setup"`, keep the rest).
+
+Times: `frozen_x` took 1.4-1.6 h per MultiRC run and 8.0-8.7 h per FEVER run. `rel_tuned` has not been
+timed; its training stops after 9.5 h at the latest.
+
 ## FEVER sessions longer than 12 hours (2026-12-21): v50, v56, v60, v61, v62
 
 Kaggle stops every session after 12 hours. Since 2026-12-21 a MultiRC/FEVER training run pauses
@@ -59,6 +126,12 @@ Kaggle stops them at 12 hours. Then open each version's Output tab:
 
 ## Round 4 (planned 2026-11-26): Hotel Reviews
 
+**Changed on 2026-12-24:** round 5 comes first, because it decides what the paper can claim on
+MultiRC and FEVER. It takes the numbers v67-v75, so the Hotel sessions move from v67-v84 to
+v76-v93; nothing else in them has changed. Do not start them before I have checked H7-H9: Location
+has only about 890 updates per epoch, so `frozen` may stop before it has converged, as it did on
+HateXplain, and may have to become `frozen_lr`.
+
 A second dataset of long reviews, after HateXplain (short posts) showed no label
 encoding: does freezing help where the label is spread over a long text, as on USR?
 Hotel Reviews (Wang et al., 2010) with the human rationales of Bao et al. (2018) is
@@ -101,12 +174,12 @@ gives spans of about 3.9 words, and a corrupted archive is refused.
 
 | # | DATASET | SEED | STAGES | est. time | save as |
 | --- | --- | --- | --- | --- | --- |
-| L1 | `"hotel_location"` | 1 | `["setup", ["a2r", "ni"], ["frozen", "frozen@w5"], "probe", "pack"]` | 4-8 h | `results/results_v67` |
-| L2 | `"hotel_location"` | 2 | same as L1 | 4-8 h | `results/results_v68` |
-| L3 | `"hotel_location"` | 3 | same as L1 | 4-8 h | `results/results_v69` |
-| L4 | `"hotel_location_std"` | 1 | same as L1 | 4-8 h | `results/results_v70` |
-| L5 | `"hotel_location_std"` | 2 | same as L1 | 4-8 h | `results/results_v71` |
-| L6 | `"hotel_location_std"` | 3 | same as L1 | 4-8 h | `results/results_v72` |
+| L1 | `"hotel_location"` | 1 | `["setup", ["a2r", "ni"], ["frozen", "frozen@w5"], "probe", "pack"]` | 4-8 h | `results/results_v76` |
+| L2 | `"hotel_location"` | 2 | same as L1 | 4-8 h | `results/results_v77` |
+| L3 | `"hotel_location"` | 3 | same as L1 | 4-8 h | `results/results_v78` |
+| L4 | `"hotel_location_std"` | 1 | same as L1 | 4-8 h | `results/results_v79` |
+| L5 | `"hotel_location_std"` | 2 | same as L1 | 4-8 h | `results/results_v80` |
+| L6 | `"hotel_location_std"` | 3 | same as L1 | 4-8 h | `results/results_v81` |
 
 ### Wave B (after I have checked wave A): Service and Cleanliness, clean split
 
@@ -115,9 +188,9 @@ run in separate sessions (each pair takes up to the 9.5 h limit):
 
 | SEED | Service, `["setup", ["a2r", "ni"], "probe", "pack"]` | Service, `["setup", ["frozen", "frozen@w5"], "probe", "pack"]` | Cleanliness, `["setup", ["a2r", "ni"], "probe", "pack"]` | Cleanliness, `["setup", ["frozen", "frozen@w5"], "probe", "pack"]` |
 | --- | --- | --- | --- | --- |
-| 1 | `results_v73` | `results_v76` | `results_v79` | `results_v82` |
-| 2 | `results_v74` | `results_v77` | `results_v80` | `results_v83` |
-| 3 | `results_v75` | `results_v78` | `results_v81` | `results_v84` |
+| 1 | `results_v82` | `results_v85` | `results_v88` | `results_v91` |
+| 2 | `results_v83` | `results_v86` | `results_v89` | `results_v92` |
+| 3 | `results_v84` | `results_v87` | `results_v90` | `results_v93` |
 
 `DATASET = "hotel_service"` or `"hotel_cleanliness"`; about 10 h each. In
 Cleanliness, the fine-tuned runs will probably reach the time limit after 2 epochs (as

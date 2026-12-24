@@ -372,14 +372,19 @@ class RationaleSelectorFactory:
         raise ValueError("selection_method not one of ['sentences', 'words']")
 
 class PairwiseSentenceGenerator(torch.nn.Module):
-    """Frozen generator that scores every sentence together with the query.
+    """Generator that scores every sentence together with the query.
 
-    A frozen BERT encodes each (query, sentence) pair on its own; a linear
-    layer scores the pair's [CLS] state, the scores are normalized into an
-    attention over the sentences, and the attention-based predictor classifies
-    from the attention-weighted [CLS] states. As in the frozen generator
-    (BlackBoxPredictor with freeze_encoder), only these two linear layers are
-    trained, and the loss is the same.
+    An encoder reads each (query, sentence) pair on its own; a linear layer
+    scores the pair's [CLS] state, the scores are normalized into an attention
+    over the sentences, and the attention-based predictor classifies from the
+    attention-weighted [CLS] states. The loss is that of BlackBoxPredictor.
+    With freeze_encoder, only these two linear layers are trained, as in the
+    frozen generator (BlackBoxPredictor with freeze_encoder).
+
+    The encoder is BERT (model), or pair_encoder: a public cross-encoder with
+    its own tokenizer that was trained to score how relevant a passage is to a
+    query. scorer = "relevance" ranks the sentences by that model's own score,
+    without any training of the ranking (only the classifier is trained).
 
     The outputs match BlackBoxPredictor: class probabilities and a token
     attention over the joint input ([CLS] query [SEP] document [SEP], without
@@ -389,13 +394,32 @@ class PairwiseSentenceGenerator(torch.nn.Module):
     with a token inside the joint input, as for every other model.
     """
 
-    def __init__(self, num_labels, model, tokenizer, selector, max_pair_length = 128, chunk_size = 256):
+    def __init__(self, num_labels, model, tokenizer, selector, max_pair_length = 128, chunk_size = 256,
+                 pair_encoder = None, pair_revision = None, freeze_encoder = True, scorer = "trained"):
         super().__init__()
-        from transformers import AutoModel
+        from transformers import AutoModel, AutoModelForSequenceClassification, AutoTokenizer
+        if scorer not in ("trained", "relevance"):
+            raise ValueError("scorer not one of ['trained', 'relevance']")
+        if scorer == "relevance" and (pair_encoder is None or not freeze_encoder):
+            raise ValueError("scorer 'relevance' needs a pair_encoder with frozen weights")
         self.num_labels = num_labels
-        self.encoder = AutoModel.from_pretrained(model)
-        for param in self.encoder.parameters():
-            param.requires_grad = False
+        self.freeze_encoder = freeze_encoder
+        self.scorer = scorer
+        # the cross-encoder's own relevance score of a pair; never trained
+        self.relevance = None
+        if pair_encoder is None:
+            self.encoder = AutoModel.from_pretrained(model)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(pair_encoder, revision = pair_revision, use_fast = True)
+            ranker = AutoModelForSequenceClassification.from_pretrained(pair_encoder, revision = pair_revision)
+            if ranker.config.num_labels != 1:
+                raise ValueError(f"{pair_encoder} has {ranker.config.num_labels} outputs, expected one relevance score")
+            self.encoder, self.relevance = ranker.base_model, ranker.classifier
+            for param in self.relevance.parameters():
+                param.requires_grad = False
+        if freeze_encoder:
+            for param in self.encoder.parameters():
+                param.requires_grad = False
         hidden_size, dropout = self.encoder.config.hidden_size, self.encoder.config.hidden_dropout_prob
         self.token_predictor = torch.nn.Sequential(torch.nn.Dropout(dropout), torch.nn.Linear(hidden_size, 1))
         self.predictor = torch.nn.Sequential(torch.nn.Dropout(dropout), torch.nn.Linear(hidden_size, num_labels))
@@ -405,15 +429,41 @@ class PairwiseSentenceGenerator(torch.nn.Module):
         self.max_pair_length = max_pair_length
         self.chunk_size = chunk_size
 
+    def train(self, mode = True):
+        super().train(mode)
+        if self.scorer == "relevance":
+            # the public model's score is used as it is, without dropout
+            self.encoder.eval()
+        return self
+
     def encode_pairs(self, queries, sentences, device):
-        states = []
-        for start in range(0, len(queries), self.chunk_size):
-            encoded = self.tokenizer(text = queries[start:start + self.chunk_size], text_pair = sentences[start:start + self.chunk_size],
+        # [CLS] state of every pair, and its relevance score if the ranking uses it
+        states, relevance = [], []
+        # a fine-tuned encoder runs in full precision with gradients, like the fine-tuned joint generator
+        trained = not self.freeze_encoder and torch.is_grad_enabled()
+        half = self.freeze_encoder and device.type == 'cuda'
+        order, chunk_size = list(range(len(queries))), self.chunk_size
+        if self.relevance is not None:
+            # pairs of similar length together, in small chunks: otherwise one long sentence pads
+            # hundreds of pairs, whose gradients may not fit into memory. Plain BERT (frozen_x)
+            # keeps the order of its runs
+            order, chunk_size = sorted(order, key = lambda i: len(queries[i]) + len(sentences[i])), 64
+        for start in range(0, len(order), chunk_size):
+            index = order[start:start + chunk_size]
+            encoded = self.tokenizer(text = [queries[i] for i in index], text_pair = [sentences[i] for i in index],
                                      is_split_into_words = True, truncation = True, max_length = self.max_pair_length,
                                      padding = True, return_tensors = 'pt').to(device)
-            with torch.no_grad(), torch.autocast(device_type = device.type, dtype = torch.float16, enabled = device.type == 'cuda'):
-                states.append(self.encoder(**encoded)[0][:, 0, :].float())
-        return torch.cat(states)
+            with torch.set_grad_enabled(trained), torch.autocast(device_type = device.type, dtype = torch.float16, enabled = half):
+                outputs = self.encoder(**encoded)
+                states.append(outputs[0][:, 0, :].float())
+                if self.scorer == "relevance":
+                    relevance.append(self.relevance(outputs[1]).squeeze(-1).float())
+        states, relevance = torch.cat(states), torch.cat(relevance) if relevance else None
+        if self.relevance is not None:
+            # back to the order of the batch
+            back = torch.argsort(torch.tensor(order, device = device))
+            states, relevance = states[back], relevance[back] if relevance is not None else None
+        return states, relevance
 
     def forward(self, batch):
         device = self.token_predictor[1].weight.device
@@ -433,8 +483,8 @@ class PairwiseSentenceGenerator(torch.nn.Module):
                 sentences.append(words[sentence])
             sentence_ids.append((ids, visible))
         hidden_size = self.encoder.config.hidden_size
-        states = self.encode_pairs(queries, sentences, device) if queries else torch.zeros(0, hidden_size, device = device)
-        scores = self.token_predictor(states).squeeze(-1)
+        states, relevance = self.encode_pairs(queries, sentences, device) if queries else (torch.zeros(0, hidden_size, device = device), None)
+        scores = self.token_predictor(states).squeeze(-1) if relevance is None else relevance
         att_preds = []
         for i, ((start, end), (ids, visible)) in enumerate(zip(spans, sentence_ids)):
             if end == start:

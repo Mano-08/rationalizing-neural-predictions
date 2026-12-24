@@ -38,6 +38,8 @@ def parse_args():
     parser.add_argument('--device', type = str, default = 'cuda')
     # Optimizer BB: pytorch optim.Adam defaults
     parser.add_argument('--bb_lr', type = float, default = 2e-5)
+    # Learning rate of the generator's two linear layers (default: --bb_lr)
+    parser.add_argument('--bb_head_lr', type = float, default = None)
     # Optimizer RP pytorch optim.Adam defaults
     parser.add_argument('--rp_lr', type = float, default = 2e-5)
     # Freeze BERT weights
@@ -85,10 +87,17 @@ def parse_args():
     # training time of all calls together
     parser.add_argument('--pause_at', type = float, default = None)
     # Generator: "joint" encodes query and document together (BERT-A2R);
-    # "pairwise" is a frozen BERT that encodes the query with each sentence
-    # on its own and trains only its two linear layers
+    # "pairwise" encodes the query with each sentence on its own (with
+    # --freeze_encoder_bb, only its two linear layers are trained)
     parser.add_argument('--generator', type = str, default = "joint", choices = ["joint", "pairwise"])
     parser.add_argument('--pair_max_length', type = int, default = 128)
+    # Pairwise generator: a public relevance model (cross-encoder with one output)
+    # to use as its encoder instead of --model, and the version of it to load
+    parser.add_argument('--pair_encoder', type = str, default = None)
+    parser.add_argument('--pair_revision', type = str, default = None)
+    # Pairwise generator: rank sentences by the trained linear layer, or by the
+    # relevance model's own score, which is never trained ("relevance")
+    parser.add_argument('--pair_scorer', type = str, default = "trained", choices = ["trained", "relevance"])
     # Joint generator: attend to document tokens only. The released generator's
     # attention also covers the query, [SEP] and padding, so its loss can be met
     # by attending to the query alone.
@@ -126,7 +135,11 @@ def main(args):
         if args.document_attention:
             raise ValueError("--document_attention is for the joint generator; the pairwise one attends to sentences only")
         bb_model = PairwiseSentenceGenerator(num_labels = 2, model = args.model, tokenizer = tokenizer, selector = rationale_selector,
-                                             max_pair_length = args.pair_max_length).to(args.device)
+                                             max_pair_length = args.pair_max_length, pair_encoder = args.pair_encoder,
+                                             pair_revision = args.pair_revision, freeze_encoder = args.freeze_encoder_bb,
+                                             scorer = args.pair_scorer).to(args.device)
+    elif args.pair_encoder is not None or args.pair_scorer != "trained":
+        raise ValueError("--pair_encoder and --pair_scorer require --generator pairwise")
     else:
         bb_model = BlackBoxPredictor(num_labels = 2, model = args.model, freeze_encoder = args.freeze_encoder_bb).to(args.device)
     print(f"Black Box Predictor: {get_num_params(bb_model)} parameters, {sum(p.numel() for p in bb_model.parameters() if p.requires_grad)} trainable")
@@ -159,7 +172,7 @@ def main(args):
             subset = args.valid_subset
         ).create_dataloader("valid", False)  # validation and test are noise-free; only train has replacement probabilities
 
-        bb_optimizer = optim.Adam(bb_model.parameters(), args.bb_lr)
+        bb_optimizer = optim.Adam(generator_parameters(bb_model, args.bb_lr, args.bb_head_lr), args.bb_lr)
         rp_optimizer = optim.Adam(rp_model.parameters(), args.rp_lr)
 
         validation_rationale_extractor = RationaleExtractor(tokenizer, args.device, legacy_selection = args.legacy_selection)
@@ -700,6 +713,16 @@ def query_logprobs(poe, split, batch, device):
         return None
     probs = [poe[split][" ".join(query)] for query in batch.examples.queries]
     return torch.tensor(probs, dtype = torch.float, device = device).clamp_min(1e-6).log()
+
+
+def generator_parameters(bb_model, lr, head_lr = None):
+    # one learning rate for the whole generator, or a separate one for its two linear layers
+    if head_lr is None:
+        return bb_model.parameters()
+    heads = list(bb_model.token_predictor.parameters()) + list(bb_model.predictor.parameters())
+    in_heads = {id(param) for param in heads}
+    rest = [param for param in bb_model.parameters() if id(param) not in in_heads]
+    return [{"params": rest, "lr": lr}, {"params": heads, "lr": head_lr}]
 
 
 def get_num_params(model):

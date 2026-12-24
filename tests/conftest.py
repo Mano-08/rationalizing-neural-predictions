@@ -54,7 +54,8 @@ def model_path(tmp_path_factory):
     vocab += ["un", "##bel", "##iev", "##ably", "film", "very", "really", "quite"]
     with open(path / "vocab.txt", "w") as f:
         f.write("\n".join(vocab))
-    BertTokenizerFast(vocab_file = str(path / "vocab.txt"), do_lower_case = True).save_pretrained(path)
+    # from_pretrained, as transformers 5 ignores vocab_file and would map every word to [UNK]
+    BertTokenizerFast.from_pretrained(str(path), do_lower_case = True).save_pretrained(path)
     torch.manual_seed(0)
     config = BertConfig(
         vocab_size = len(vocab),
