@@ -27,13 +27,6 @@ def write_split(path, rng, num_documents):
             f.write(json.dumps([sentences, label, [evidence], ["was", "the", "movie", "good"]]) + "\n")
 
 
-@pytest.fixture(autouse = True)
-def load_in_this_process(monkeypatch):
-    # macOS starts a new Python process for every data loader worker, which takes seconds each time
-    loader = datasets_ce.DataLoader
-    monkeypatch.setattr(datasets_ce, "DataLoader", lambda **options: loader(**{**options, "num_workers": 0}))
-
-
 @pytest.fixture(scope = "module")
 def ce_path(tmp_path_factory):
     path = tmp_path_factory.mktemp("ce")

@@ -29,11 +29,14 @@ dataset).
 
 **Alignment fix.** The released noise injection paired the selection mask (which has no `[CLS]` position) with word indices that include it, so during training with `--inject_noise` the rationale predictor received the token *before* every selected token. This is fixed by default. Pass `--legacy_alignment` to train exactly as released, e.g. to reproduce published numbers. Models trained without `--inject_noise` are unaffected. `models_ce.py` (MultiRC, FEVER) pairs the mask with word indices the same way; it has not been checked or changed.
 
+**Loss.** The released code passes the probabilities of both predictors to a cross-entropy that expects logits, so the softmax is applied twice, and confident mistakes give almost no gradient. It also sums the divergence between the predictors over the batch, with the arguments of its KL terms exchanged. Both are kept as the default, to reproduce earlier runs. `--standard_loss` trains with the objective as published.
+
 ### Training
 
 | Option | Effect |
 | --- | --- |
 | `--seed` | Seeds initialization, batch order and noise. |
+| `--standard_loss` | Trains with the objective as published instead of the released loss, see above. |
 | `--legacy_alignment` | Trains with the released (shifted) alignment between selection and predictor input, see above. |
 | `--noise_schedule=constant` | Fixed noise level `--noise_p` (original NI, the default). |
 | `--noise_schedule=exponential\|cosine\|linear` | Open-loop decay from `--noise_p0` to `--noise_p`. `--noise_gamma` is the exponential decay rate **per epoch**. |
@@ -80,6 +83,32 @@ One-time preparation for the options above:
     python aggregate_results.py --runs ni="trained/ni_seed*" ours="trained/ours_seed*" --baseline=ni
 
 prints mean (std) over runs and a paired bootstrap of the F1 difference against the baseline.
+
+## Random seeds: one-sided generators and averages
+
+Generators that differ in their random seed only can select different tokens at the same accuracy. To tell two classes apart, the evidence for one of them is enough, and chance decides which one a generator looks for. These tools measure this and make use of it. All commands are run from `model`. The names of the runs of one method may differ in `_seed<N>` only.
+
+**Which class does a model look for?** Evaluate every run twice, on its own rationales and on random ones, then compare the answers. An evaluation writes into its own folder, which holds a link to the `checkpoints` of the run. Repeat the options that the run was trained with, for instance for seed 1:
+
+    mkdir -p ../results/a2r_seed1__tail ../results/a2r_seed1__tail_random
+    ln -s ../a2r_seed1/checkpoints ../results/a2r_seed1__tail/checkpoints
+    ln -s ../a2r_seed1/checkpoints ../results/a2r_seed1__tail_random/checkpoints
+    python run_words.py --evaluate --save_attention --data_path=... --save_path=../results/a2r_seed1__tail
+    python run_words.py --evaluate --selection_method=random --data_path=... --save_path=../results/a2r_seed1__tail_random
+    python sides.py ../results --attention tail --random tail_random --window 5
+
+A model that gives more than 90% of the random selections the same label looks for the evidence of the other label only. `sides.py` also averages the attention of several runs and lets each count where it looks. With annotated rationales, it reports the F1 of single runs, averages and weighted averages.
+
+**How much of the error is seed noise?** `python agreement.py ../results --include tail --window 5` reports the agreement of the seeds (kappa), the value of a vote, and the gain from averaging that they predict.
+
+| Option of `run_words.py` | Effect |
+| --- | --- |
+| `--start_side={0,1}` | Starts the attention in the direction of one class, so the generator looks for its evidence. For experiments on the cause. |
+| `--generator_only` | Trains a generator alone, as an attention-based classifier. `--generator_model` chooses its encoder. |
+| `--generators RUN RUN ...` | Trains the rationale predictor on the averaged attention of the generators of these runs. |
+| `--generator_only --imitate RUN RUN ...` | Trains one generator, the student, to reproduce this average. `--teacher_random_positive P P ...` weights the teachers by where they look. |
+
+`llm_select.py` asks a language model for its verdict and its evidence, without training, and saves both in the same format.
 
 ### Tests
 

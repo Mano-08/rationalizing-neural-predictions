@@ -1,0 +1,1248 @@
+\documentclass[11pt]{article}
+
+% "review" for submission (anonymous, line numbers), "final" for the camera-ready
+% version, "preprint" for a non-anonymous version with page numbers.
+\usepackage[review]{acl}
+
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+
+% ---------------------------------------------------------------------------
+% Draft markers. Red numbers are preliminary; --?-- marks results that are
+% still missing. FG+PS and reproduced fine-tuned models in TAIL: mean over
+% seeds 1-3 (with or without the alignment defect); noise ablations: seeds
+% 1-2; HEAD runs and independent classifiers: one run each.
+% Set \draftfalse once every number is final: the markers then disappear.
+\newif\ifdraft
+\draftfalse
+\newcommand{\pend}[1]{\ifdraft\textcolor{red!75!black}{#1}\else#1\fi}
+\newcommand{\tbd}{\ifdraft\textcolor{red!75!black}{--?--}\else--\fi}
+\newcommand{\todo}[1]{\ifdraft\textcolor{blue!70!black}{[TODO: #1]}\fi}
+% ---------------------------------------------------------------------------
+
+\newcommand{\HEAD}{\textup{\textsc{Head}}}
+\newcommand{\TAIL}{\textup{\textsc{Tail}}}
+\newcommand{\sg}{\operatorname{sg}}
+\newcommand{\JSD}{\operatorname{JSD}}
+\newcommand{\CE}{\operatorname{CE}}
+\newcommand{\tfidf}{TF$\ast$IDF}
+
+% Repository link: hidden in the anonymous review version, shown with the final or preprint option.
+\makeatletter
+\newcommand{\repolink}{\ifacl@anonymize Link withheld for anonymous review.\else\url{https://github.com/Mano-08/rationalizing-neural-predictions}\fi}
+\makeatother
+
+\title{Freeze, Don't Perturb: Frozen Generators and Phrase Selection\\for Plausible Unsupervised Rationales}
+
+\author{Mano W \and Maddili Gnana Pramod \and Hima Bindu Kommanti \\
+  Department of Computer Science and Engineering \\
+  National Institute of Technology, Andhra Pradesh, India \\
+  \texttt{\{421215,421210\}@student.nitandhra.ac.in}, \texttt{himabinduk@nitandhra.ac.in}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Unsupervised selective rationalization trains a generator to extract a rationale and a predictor to classify from it. Noise injection \citep{storek-etal-2023-unsupervised} randomly replaces unimportant rationale words during training, making fine-tuned BERT generators more plausible. On USR Movie Review, it does not steer the generator: no gradient carries the noise back, and selections are hit by noise as often as random ones. Its benefit varies strongly between seeds; rationales are plausible only where selections no longer encode the label. Freezing the generator's encoder achieves this without noise; its rationales are more plausible on average than with noise injection or two other remedies, and far more stable. Averaging attention over five-token windows adds about three F1 points. The released code uses the beginning of long reviews, the published numbers the end; there, both changes raise token F1 from 33.3 to 34.2, accuracy from 87.9 to 91.8, and IOU-F1 from 38.4 to 50.9 (a fixed text block: 43.0). On MultiRC and FEVER, the first sentences are as plausible as fine-tuned BERT generators' selections, and BM25 beats every BERT generator. A frozen encoder pretrained on search relevance beats BM25; fine-tuning it costs 8.8 F1 points on MultiRC, but none on FEVER.
+\end{abstract}
+
+% ===========================================================================
+\section{Introduction}
+% ===========================================================================
+
+Selective rationalization makes a classifier inherently interpretable: a \emph{generator} extracts a short rationale from the input and a \emph{predictor} classifies from the extracted rationale alone \citep{lei-etal-2016-rationalizing}. Because the predictor never sees the rest of the input, the rationale is faithful to the prediction. Nothing in the training objective, however, asks the rationale to be \emph{plausible}, that is, to convince a human of the label \citep{jacovi-goldberg-2021-aligning}. Without rationale supervision, generator and predictor can agree on selections that predict the label without explaining it, such as stopwords and punctuation \citep{yu-etal-2019-rethinking}. Such a selection \emph{encodes} the label \citep{jethani-etal-2021-learned,puli-etal-2024-explanations}: the choice of tokens itself reveals the label. The problem grows with the capacity of the generator \citep{jacovi-goldberg-2021-aligning}.
+
+\citet{storek-etal-2023-unsupervised} address this \emph{degeneration} with noise injection (NI): during training, words of the rationale with low \tfidf{} are replaced with random vocabulary words before the predictor reads them. They argue that the noise keeps the generator from learning how the predictor reads its selections, and report that with NI, a fine-tuned BERT generator \citep{devlin-etal-2019-bert} selects rationales closer to human ones than a frozen one on their USR Movie Review benchmark (token F1 33.3 vs.\ 30.0, IOU-F1 38.4 vs.\ 29.9).
+
+We set out to improve NI by adapting the noise level during training. We could not, and this paper explains why and what works instead. In BERT-A2R, the architecture NI is applied to, the generator learns only from an \emph{attention-based predictor} that classifies the review from its attention; from the noisy rationale, it learns only the label guessed by the \emph{rationale-based predictor}, not which selected words were replaced (\S\ref{sec:analysis}). Accordingly, noise hits the words our generators select as often as randomly chosen ones, at the published or a controlled noise level, and a gradient path to the generator only made the rationales less plausible. Every fine-tuned generator also selected more stopwords and punctuation than a random selection.
+
+Noise injection still makes a fine-tuned generator more plausible, by 2.4 to 8.1 F1 points in all four pairs of runs that share a seed and differ only in the noise. This is consistent with the noise breaking the encoding, but in two of three seeds the encoding survives the noise (\S\ref{sec:discussion}). The released code also has a defect: during training, it shows the rationale-based predictor the word before each selected word (App.~\ref{app:defects}). With this defect, NI \emph{as released} breaks the encoding in two of three seeds, but varies almost as much as NI \emph{as described} (F1 23.3 to 32.5 vs.\ 19.5 to 31.4), and neither reaches the published 33.3 on average (\S\ref{sec:results}).
+
+Finally, the published USR numbers correspond to an evaluation window that keeps the \emph{end} of each review (\TAIL), whereas the released code keeps the beginning (\HEAD; \S\ref{sec:protocol}). Because 85\% of the test reviews exceed BERT's 512-token limit, this choice alone changes F1 by 1.7 to 3.6 points.
+
+The analysis points to the capacity of the generator rather than to the noise. We therefore keep the generator's encoder at its pretrained weights, so that only the token scorer and the classifier of the attention-based predictor are trained (2,307 parameters). We also rank tokens by their attention averaged over five-token windows, so that the rationale's fixed budget is spent on phrases rather than isolated tokens (\S\ref{sec:method}). In our reproductions, the frozen generator is more plausible on average than the fine-tuned one without noise, with NI as described or as released, or with either of two other published remedies \citep{liu2023dr,liu-etal-2025-exploring}, and it varies far less between seeds. Phrase selection adds about three F1 points to every generator. In \TAIL, the window of the published numbers, the result improves on the best published model in accuracy (91.8 vs.\ 87.9), in IOU-F1 (50.9 vs.\ 38.4; one fixed block of text: 43.0) and in token F1 by a margin that is not significant (34.2 vs.\ 33.3; \S\ref{sec:results}).
+
+Our contributions are:
+\begin{itemize}
+  \setlength\itemsep{1pt}
+  \item an analysis showing that noise injection does not teach the generator of BERT-A2R to avoid the words it replaces, even through an added gradient path, with four diagnostics: how often noise hits the selected words, how many are stopwords and punctuation, how well these alone predict the label, and the predictor's accuracy on random selections;
+  \item a reproducibility audit of the USR benchmark: a test that identifies the evaluation window from published micro precision and recall alone, and fixes for four defects in the released code, one of which changes the F1 of NI by $-4$ to $+10$ points;
+  \item a frozen generator, which without noise is more plausible on USR on average than noise injection and two other published remedies, and far more stable across seeds, and phrase selection, which adds about three F1 points to any generator there; together, they improve on the published state of the art;
+  \item results on MultiRC and FEVER, where the first sentences are as plausible as fine-tuned BERT generators' selections, with or without NI, and BM25 beats every BERT generator; a frozen generator pretrained on search relevance beats BM25, and fine-tuning it costs 8.8 F1 points on MultiRC, but none on FEVER;
+  \item negative results for adjusting the noise level during training and for noise that does reach the generator (evidence noise).
+\end{itemize}
+We release our code and all diagnostics.\footnote{\repolink}
+
+% ===========================================================================
+\section{Related Work}
+% ===========================================================================
+
+\paragraph{Selective rationalization.}
+\citet{lei-etal-2016-rationalizing} train a generator and an encoder with REINFORCE and penalties for sparsity and continuity. Later work makes selection differentiable \citep{bastings-etal-2019-interpretable}, maximizes the mutual information between the selected features and the model's output \citep{chen2018learning}, controls conciseness with an information bottleneck \citep{paranjape-etal-2020-information}, or frames it as a game between several players \citep{chang2019game,chang2020invariant}. A2R \citep{yu2021understanding} adds an attention-based predictor that gives the generator a dense gradient, and BERT-A2R \citep{storek-etal-2023-unsupervised} replaces A2R's GloVe-based encoders with BERT (\S\ref{sec:background}). Supervised alternatives learn from annotated rationales \citep{zaidan-etal-2007-using,deyoung-etal-2020-eraser} or train the components separately \citep{jain-etal-2020-learning}; we stay unsupervised.
+
+\paragraph{Degeneration and its remedies.}
+Degeneration has been traced to the interplay of the two players: \citet{yu-etal-2019-rethinking} observe generators that communicate the label through punctuation, and \citet{jacovi-goldberg-2021-aligning} argue that any generator able to represent the label can encode it in its selection. \citet{jethani-etal-2021-learned} show that a selector trained jointly with a predictor can encode the prediction in the features it selects, and \citet{puli-etal-2024-explanations} define such encoding formally; both propose evaluations that detect it. \citet{liu2025a2i} show that the generator can create a spurious correlation between its selections and the label even in clean data. \citet{zheng-etal-2022-irrationality} call for more rigorous evaluation of rationales. Proposed remedies include a shared encoder \citep{liu2022fr}, a lower learning rate for the predictor (DR; \citealp{liu2023dr}), multiple generators \citep{liu-etal-2023-mgr}, diagnostic objectives \citep{atanasova2022diagnostics}, random perturbation of the selection (VER; \citealp{liu-etal-2025-exploring}), and noise injection \citep{storek-etal-2023-unsupervised}. We instead freeze the generator's encoder.
+
+\paragraph{Contiguous rationales.}
+Humans annotate phrases. Earlier models encourage contiguity with a fused-lasso penalty \citep{lei-etal-2016-rationalizing,bastings-etal-2019-interpretable}, structured inference \citep{guerreiro-martins-2021-spectra}, or by extracting contiguous spans \citep{jain-etal-2020-learning}. Our phrase selection is a parameter-free smoothing of the attention before top-$k$ selection and does not change the loss.
+
+\paragraph{Frozen representations and attention.}
+Frozen pretrained features are competitive with fine-tuning on many tasks \citep{peters-etal-2019-tune}, and a linear head on frozen states is a probe whose capacity is limited by design \citep{hewitt-liang-2019-designing}. Whether attention weights explain a model's predictions is debated \citep{jain-wallace-2019-attention,wiegreffe-pinter-2019-attention}; here, the attention only decides what the predictor sees.
+
+\paragraph{Evaluation and reproducibility.}
+\citet{sun2019finetune} show that the part of a long review that BERT keeps affects its sentiment accuracy; we show that it also changes rationale metrics, so published numbers can only be compared within the same window. Our check of the released code and the published numbers adds to research on reproducibility in NLP \citep{belz-etal-2021-systematic}.
+
+% ===========================================================================
+\section{Background: BERT-A2R with Noise Injection}
+\label{sec:background}
+% ===========================================================================
+
+Let $x = (x_1, \dots, x_T)$ be a tokenized review with label $y$. BERT-A2R has three parts (Figure~\ref{fig:architecture}).
+
+\paragraph{Generator.} A BERT encoder maps $x$ to states $h_1, \dots, h_T$. A linear scorer computes $s_i = w^\top h_i$, and $a = \operatorname{softmax}(s)$ is the generator's attention.
+
+\paragraph{Attention-based predictor.} It shares the generator's encoder and classifies from the attention-pooled states, which we call its \emph{evidence}: $\hat{y}^a = \operatorname{softmax}(W \sum_i a_i h_i)$.
+
+\paragraph{Selection and rationale-based predictor.} The rationale mask $m$ keeps the $k = \operatorname{round}(0.2\,T)$ tokens with the highest attention. A second BERT reads the selected tokens in order and predicts $\hat{y}^r$.
+
+\paragraph{Training.} Each predictor minimizes its cross-entropy (CE) plus a closeness term, the Jensen--Shannon divergence (JSD) to the other predictor:
+\begin{align}
+  \mathcal{L}_a &= \CE(\hat{y}^a, y) + \lambda \JSD\big(\hat{y}^a, \sg[\hat{y}^r]\big), \label{eq:la} \\
+  \mathcal{L}_r &= \CE(\hat{y}^r, y) + \lambda \JSD\big(\sg[\hat{y}^a], \hat{y}^r\big), \label{eq:lr}
+\end{align}
+where $\sg$ stops the gradient and $\lambda = 0.1$. The generator receives gradient only from Eq.~\ref{eq:la}: top-$k$ selection passes no gradient, and $\sg$ blocks the path through the attention-based predictor in Eq.~\ref{eq:lr}. As in the released code, some details differ from Eqs.~\ref{eq:la}--\ref{eq:lr}, for all models alike (App.~\ref{app:defects}).
+
+\paragraph{Noise injection.} During training, each selected word $x_i$ is replaced with probability $\min(1, p\,r_i)$ before the rationale-based predictor reads it, a scheme adapted from unsupervised data augmentation \citep{xie2020uda}. The replacement is drawn from the vocabulary with a probability that decreases with its ATF$\ast$IDF (\tfidf{} with the term frequency averaged over the corpus), to avoid drawing words that indicate a label. The replacement weight
+\begin{equation}
+  r_i = |d| \, \frac{t_{\max} - t_i}{\sum_{j \in d} (t_{\max} - t_j)}
+  \label{eq:r}
+\end{equation}
+is high for words with low \tfidf{} $t_i$ in document $d$, where $t_{\max}$ is the highest \tfidf{} in $d$. By construction, $r$ averages 1 over a document, so a random word is replaced with probability $p$ on average. \citet{storek-etal-2023-unsupervised} use $p = 0.2$ on USR.
+
+\paragraph{Names.} A2R denotes our reproduction of BERT-A2R with a fine-tuned generator and no noise, not the GloVe-based A2R of \citet{yu2021understanding}. A2R+NI, or +NI, adds NI as described, and +NI\textsubscript{released} adds NI as released (App.~\ref{app:defects}). FG is our frozen generator and PS our phrase selection (\S\ref{sec:method}). \HEAD{} and \TAIL{} are the evaluation windows that keep the beginning and the end of reviews longer than 512 wordpieces (\S\ref{sec:protocol}). \S\ref{sec:setup} lists all models.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=0.95cm, inner sep=3pt},
+  frozen/.style={box, fill=blue!10},
+  gen/.style={box, fill=orange!18},
+  pred/.style={box, fill=green!14},
+  fixed/.style={box, fill=gray!12},
+  noise/.style={box, dashed, fill=red!7},
+  loss/.style={draw, circle, inner sep=1pt, minimum size=0.75cm, fill=white},
+  arr/.style={-{Latex[length=1.6mm]}},
+  node distance=0.55cm and 0.45cm]
+  \node[fixed] (x) {review $x$\\(512 tokens)};
+  \node[frozen, right=of x] (enc) {BERT encoder\\\textbf{frozen}};
+  \node[gen, right=of enc] (scorer) {linear scorer\\$a = \operatorname{softmax}(w^\top h)$};
+  \node[fixed, right=of scorer] (sel) {\textbf{window average}\\then top 20\%};
+  \node[noise, right=of sel] (ni) {NI\\(training)};
+  \node[pred, right=of ni] (rp) {rationale-based\\predictor (BERT)};
+  \node[loss, right=of rp] (lr) {$\mathcal{L}_r$};
+  \node[gen, below=of scorer] (ap) {attention-based predictor\\$\hat{y}^a = \operatorname{softmax}(W \sum_i a_i h_i)$};
+  \node[noise, below=of enc] (en) {EN\\(training)};
+  \node[loss, right=0.6cm of ap] (la) {$\mathcal{L}_a$};
+  \node[loss, below=of rp] (jsd) {JSD};
+  \draw[arr] (x) -- (enc);
+  \draw[arr] (enc) -- node[above] {$h$} (scorer);
+  \draw[arr] (scorer) -- node[above] {$a$} (sel);
+  \draw[arr] (sel) -- node[above] {$m$} (ni);
+  \draw[arr] (ni) -- (rp);
+  \draw[arr] (rp) -- node[above] {$\hat{y}^r$} (lr);
+  \draw[arr] (enc) -- node[left] {$h$} (en);
+  \draw[arr] (en) -- (ap);
+  \draw[arr] (scorer) -- node[right] {$a$} (ap);
+  \draw[arr] (ap) -- node[above] {$\hat{y}^a$} (la);
+  \draw[arr] (rp) -- (jsd);
+  \draw[arr, dashed] (jsd) -- node[above] {$\operatorname{sg}[\hat{y}^r]$} (la);
+\end{tikzpicture}}
+\caption{BERT-A2R and our changes (bold). Orange: the generator, trained only by $\mathcal{L}_a$ (Eq.~\ref{eq:la}); green: the rationale-based predictor, trained by $\mathcal{L}_r$; blue: frozen in our model. The rationale-based predictor reaches $\mathcal{L}_a$ only through a stop-gradient JSD term (dashed), and top-$k$ selection passes no gradient, so noise on the rationale (NI) cannot tell the generator which selected word was replaced. Noise on the generator's evidence (EN, \S\ref{sec:en}) enters $\mathcal{L}_a$ directly. We freeze the encoder and average the attention over a window before selection.}
+\label{fig:architecture}
+\end{figure*}
+
+% ===========================================================================
+\section{What Noise Injection Does Not Do}
+\label{sec:analysis}
+% ===========================================================================
+
+\subsection{No token-level credit assignment}
+\label{sec:credit}
+
+Since only Eq.~\ref{eq:la} reaches the generator (\S\ref{sec:background}), the rationale-based predictor affects it only through $\sg[\hat{y}^r]$, a two-class distribution for the whole document weighted by $\lambda = 0.1$. When noise replaces a selected word, the generator can therefore learn at most that $\hat{y}^r$ changed, not which word was replaced or that selecting it was a mistake. The mechanism NI relies on, making implausible selections costly for the generator, has no path here.
+
+This gives a simple test. If NI punished the generator for selecting the words it tends to replace, the generator would learn to stop selecting them. We measure this with the \emph{exposure} of a rationale: the average replacement weight $r_i$ (Eq.~\ref{eq:r}) of its words. Because $r$ averages 1 over a review, a random selection has an exposure of about 1, and one that avoids the words NI tends to replace a lower one. In every run with NI on USR, the exposure stays at about 1.0 throughout training (1.02 at the end of training in both seeds of the frozen generator of \S\ref{sec:method} with NI, and 1.02--1.08 in the three seeds of the fine-tuned generator trained in \TAIL). The generator never learns to avoid the noise: its words are replaced at least as often as random ones.
+
+A gradient path does not change this. We added a straight-through gate that passes the loss of the rationale-based predictor to the attention of each selected word (App.~\ref{app:remedies}). With this coupling, the exposure of A2R+NI stays at 1.00--1.05, and on average, F1 falls by 9.0 points (in every seed) and accuracy rises by 2.4: the generator learns selections that are easier to classify, not more plausible.
+
+\subsection{Fine-tuned generators select stopwords and punctuation}
+\label{sec:degeneration}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Model & Acc & P & R & F1 & IOU & Stop \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Fine-tuned generator, trained in \HEAD}} \\
+A2R & 88.1 & 11.2 & 30.6 & 16.4 & 17.8 & .64 \\
+\ + NI & 85.1 & 13.4 & 36.7 & 19.6 & 20.5 & .56 \\
+\ + NI\textsubscript{released} & 81.7 & 16.8 & 46.1 & 24.7 & 27.3 & .61 \\
+\ + NI\textsubscript{PI} & 81.3 & 11.6 & 31.8 & 17.0 & 17.5 & .71 \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Fine-tuned generator, trained in \TAIL}} \\
+A2R & 86.4 & 12.1 & 33.1 & 17.7 & 17.6 & .65 \\
+\ + NI & 85.0 & 14.7 & 40.1 & 21.5 & 24.0 & .63 \\
+\ + NI\textsubscript{released} & 84.7 & 16.8 & 45.8 & 24.5 & 27.6 & .63 \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Frozen generator, trained in \TAIL}} \\
+FG & 87.1 & 19.0 & 52.0 & 27.8 & 27.0 & .41 \\
+FG + PS & 88.4 & 21.1 & 57.8 & \textbf{31.0} & \textbf{46.8} & .51\textsuperscript{$\ast$} \\
+\midrule
+Random selection & -- & 7.3 & 20.0 & 10.7 & -- & .51 \\
+Human rationales & -- & -- & -- & -- & -- & .46 \\
+\bottomrule
+\end{tabular}
+\caption{Evaluation in \HEAD, the window of the released code (\S\ref{sec:protocol}; trained in \HEAD: seed 1; trained in \TAIL: mean over three seeds). Stop: share of stopwords and punctuation among the selected words. NI\textsubscript{released}: with the alignment defect (App.~\ref{app:defects}); NI\textsubscript{PI}: noise level set by a controller on predictor disagreement. Random selection: expected scores of 20\% random tokens (Stop measured in \TAIL). Human rationales: all annotated words. \textsuperscript{$\ast$}Phrases include the stopwords and punctuation between content words.}
+\label{tab:degeneration}
+\end{table}
+
+Table~\ref{tab:degeneration} shows our reproduction of BERT-A2R with a fine-tuned generator under the protocol of the released code. Trained in \HEAD, it reaches token F1 of 16.4 to 24.7 across noise settings, and every run spends more of its rationale on stopwords and punctuation (56--71\%) than a random selection of the same size (51\%), the human annotators (46\%), or a frozen generator (41\%); so do the two runs trained in \TAIL{} that come close to the published results (63\% and 56\%, \S\ref{sec:results}). A controller that raised $p$ when the predictors disagreed on the clean rationale had nothing to react to: they agreed even with 71\% stopwords and punctuation.
+
+\subsection{A contextual encoder can place the label on any token}
+\label{sec:anywhere}
+
+Why does the generator not prefer the words that express the sentiment? Its only objective, Eq.~\ref{eq:la}, asks the attention-pooled states to predict the label, and each state of a deep contextual encoder mixes information from the whole review. On cached BERT-base states (App.~\ref{app:diagnostics}), restricting the attention to stopwords and punctuation leaves accuracy almost unchanged, for pretrained states (83.2\% vs.\ 83.7\% with free attention) as for those of a BERT fine-tuned on IMDb (90.3\% vs.\ 90.6\%). A fine-tuned scorer can also encode the label in \emph{which} tokens it selects: if it reads fine-tuned states but the attention-based predictor receives only the layer-0 embeddings of stopwords and punctuation, which carry no sentiment, the predictor still reaches 89.5\% accuracy, against 61.1\% when the scorer reads layer-0 embeddings too. This is the encoding that \citet{yu-etal-2019-rethinking} and \citet{jacovi-goldberg-2021-aligning} describe. Rationale noise does not reach the place where it is formed; at most, it keeps the predictor from reading it (\S\ref{sec:discussion}), and even noise that reaches the generator (\S\ref{sec:en}) does not help a fine-tuned encoder (App.~\ref{app:diagnostics}). This capacity to encode the label motivates freezing the generator.
+
+% ===========================================================================
+\section{Method}
+\label{sec:method}
+% ===========================================================================
+
+\subsection{Frozen generator (FG)}
+
+We keep the generator's encoder at its pretrained BERT-base weights and train only the scorer $w$ and the classifier $W$ of the attention-based predictor ($769 + 1{,}538 = 2{,}307$ parameters). The rationale-based predictor is fine-tuned as before, and the losses (Eqs.~\ref{eq:la}--\ref{eq:lr}) are unchanged. With frozen states, the scorer is a linear probe \citep{hewitt-liang-2019-designing}: it ranks tokens along one direction of a fixed representation space and has far less freedom to encode the label than a fine-tuned encoder. Empirically, it prefers content words: on average, only 41\% (\HEAD, Table~\ref{tab:degeneration}) and 42\% (\TAIL) of its single-token selections are stopwords and punctuation, fewer than in a random selection (51\%) or in human rationales (46\%). It is the fixed-generator baseline of \citet{storek-etal-2023-unsupervised} (\S\ref{sec:results}).
+
+\subsection{Phrase selection (PS)}
+
+Top-$k$ selection of single tokens produces scattered tokens: the frozen generator's selections form spans of 1.9 words on average, while human rationales consist of spans of 7.7 words. We rank tokens by their attention averaged over a centered window of $w$ tokens,
+\begin{equation}
+  \tilde{a}_i = \frac{1}{|N_i|} \sum_{j \in N_i} a_j,
+  \label{eq:window}
+\end{equation}
+where $N_i = \{ j : |j - i| \le (w-1)/2,\ 1 \le j \le T \}$, and select the $k$ tokens with the highest $\tilde{a}_i$. The budget $k$ is unchanged. A token with high attention lifts its neighbors, so the budget is spent on phrases around the tokens the generator ranks highest. Phrase selection has no parameters, is applied in the same way during training and evaluation, and can be applied to any trained generator. We use $w = 5$, shorter than the average human span; \S\ref{sec:ablations} reports $w \in \{1, 5, 9\}$.
+
+\subsection{Evidence noise (EN), a diagnostic variant}
+\label{sec:en}
+
+To test whether noise helps once it reaches the generator, EN moves it into the evidence of the attention-based predictor, whose loss $\mathcal{L}_a$ trains the generator: during training, each state $h_i$ in $\sum_i a_i h_i$ is replaced, with probability $\min(1, p\,r_i)$, by the state of a random word from the batch (without gradient), while $a$ is still computed from the clean states. Attending to words the noise tends to replace then raises $\mathcal{L}_a$. The \emph{attention exposure} $E = \sum_i a_i r_i$ is about 1 for uniform attention and lower if the attention avoids these words; App.~\ref{app:noise} also adjusts $p$ to hold $E$ at a target.
+
+% ===========================================================================
+\section{Experimental Setup}
+\label{sec:setup}
+% ===========================================================================
+
+\paragraph{Data.}
+USR Movie Review \citep{storek-etal-2023-unsupervised} trains on 40,000 IMDb reviews \citep{maas-etal-2011-learning}, validates on 10,000 more, and tests on the 2,000 reviews of ERASER Movie Reviews \citep{deyoung-etal-2020-eraser,zaidan-eisner-2008-modeling,pang-lee-2004-sentimental}, which carry token-level human rationales. The test reviews average 774 words, and 85\% exceed 512 wordpieces. Human rationales cover 7.6\% of the words, in 7.6 spans of 7.7 words per review; 46\% are stopwords and punctuation.
+
+\paragraph{Evaluation window.}
+\label{sec:protocol}
+For a review longer than 512 wordpieces, BERT sees either its beginning (\HEAD, the released code) or its end (\TAIL). The choice matters for plausibility: 54\% of the human-annotated words survive truncation in \HEAD{} and 68\% in \TAIL, presumably because reviewers often state their verdict at the end. Which window do the published numbers use? Micro precision and recall share their numerator, and every model selects the same fraction of the tokens, so their ratio $R/P$, the number of selected tokens divided by the number of annotated tokens inside the window, is a property of the window, not of the model (App.~\ref{app:window}). All our evaluations give $R/P = 2.735$ in \HEAD{} and $2.164$--$2.165$ in \TAIL; all four USR rows of \citet{storek-etal-2023-unsupervised} give $2.16$. The published numbers therefore correspond to \TAIL, and we compare with them in \TAIL{} only, reporting \HEAD{} as well. As in the released code, plausibility is computed over the tokens inside the window.
+
+\paragraph{Metrics.}
+\emph{Plausibility}: following \citet{storek-etal-2023-unsupervised}, token-level micro precision, recall and F1 against the human rationales, and IOU-F1 with partial-match threshold 0.1 \citep{deyoung-etal-2020-eraser,paranjape-etal-2020-information}. \emph{Accuracy}: of the rationale-based predictor. \emph{Faithfulness}: comprehensiveness and sufficiency \citep{deyoung-etal-2020-eraser} of the rationale-based predictor and of an independent BERT classifier trained on full reviews, raw, normalized \citep{carton-etal-2020-evaluating} and as AOPC (App.~\ref{app:faithfulness}). \emph{Diagnostics}: a random selection of the same size, the share of stopwords and punctuation among the selected words, and the mean span length. App.~\ref{app:definitions} defines every reported quantity.
+
+\paragraph{Models.}
+\emph{Published:} the BERT-A2R variants of \citet{storek-etal-2023-unsupervised} (fixed or fine-tuned generator, with or without NI). \emph{Reproduced:} A2R, +NI and +NI\textsubscript{released} with $p = 0.2$, trained in \HEAD{} with seed 1 and in \TAIL{} with seeds 1 to 3, and NI whose level is set by a controller on predictor disagreement (+NI\textsubscript{PI}), trained in \HEAD{} with seed 1. \emph{Other remedies} (App.~\ref{app:remedies}), applied to A2R in \TAIL{} with seeds 1 to 3: DR \citep{liu2023dr}, whose predictor learns at 0.2 times the generator's rate, and VER \citep{liu-etal-2025-exploring}, which during training swaps 20\% of the selected tokens for unselected ones. \emph{Ours:} the frozen generator with phrase selection (FG+PS), the same model evaluated with single tokens (FG), and FG+PS trained with noise on the rationale (+NI) or the evidence (+EN).
+
+\paragraph{Implementation.}
+We use \texttt{bert-base-uncased} with Transformers \citep{wolf-etal-2020-transformers} and the settings of \citet{storek-etal-2023-unsupervised}: Adam \citep{kingma2015adam} with learning rate $2 \cdot 10^{-5}$ (exceptions: App.~\ref{app:training}), batch size 16, at most 5 epochs, $k = 20\%$ and $\lambda = 0.1$. We keep the checkpoint of the last epoch in which both validation losses improved (patience 2); validation is noise-free. Unlike \citet{storek-etal-2023-unsupervised}, who train the fixed generator with batch size 64 for 10 epochs, we use the same settings for all models on USR. Results in \TAIL{} are means over three seeds (noise variants of FG+PS: two). We compare same-seed models with a paired bootstrap (App.~\ref{app:training}).
+
+% ===========================================================================
+\section{Results}
+\label{sec:results}
+% ===========================================================================
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Model & Acc & P & R & F1 & IOU \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Published \citep{storek-etal-2023-unsupervised}, 5 seeds}} \\
+Fixed gen. & 85.0\textsubscript{0.8} & 21.9 & 47.4 & 30.0\textsubscript{0.5} & 29.9\textsubscript{0.6} \\
+Fixed gen.\ + NI & 85.8\textsubscript{1.1} & 22.3 & 48.2 & 30.5\textsubscript{0.6} & 30.7\textsubscript{0.8} \\
+Tuned gen. & 82.4\textsubscript{8.6} & 20.2 & 43.7 & 27.6\textsubscript{3.0} & 29.1\textsubscript{5.3} \\
+Tuned gen.\ + NI & 87.9\textsubscript{1.8} & 24.4 & 52.7 & 33.3\textsubscript{0.8} & 38.4\textsubscript{1.9} \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Tuned generator, trained in \TAIL}} \\
+A2R & 89.1\textsubscript{1.8} & 14.2 & 30.7 & 19.4\textsubscript{3.4} & 19.0\textsubscript{2.8} \\
+\ + PS\textsuperscript{$\ddagger$} & 80.3\textsubscript{12.2} & 16.4 & 35.5 & 22.4\textsubscript{2.5} & 33.9\textsubscript{3.5} \\
+\ + NI & 88.6\textsubscript{3.4} & 17.9 & 38.8 & 24.5\textsubscript{6.2} & 27.1\textsubscript{7.2} \\
+\ + NI + PS\textsuperscript{$\ddagger$} & 86.4\textsubscript{5.0} & 19.8 & 42.8 & 27.0\textsubscript{6.7} & 41.4\textsubscript{9.8} \\
+\ + NI\textsubscript{released} & 87.1\textsubscript{4.4} & 20.2 & 43.7 & 27.6\textsubscript{4.6} & 30.9\textsubscript{4.8} \\
+\ + NI\textsubscript{released} + PS\textsuperscript{$\ddagger$} & 88.4\textsubscript{2.7} & 22.1 & 47.9 & 30.3\textsubscript{5.1} & 46.6\textsubscript{6.5} \\
+\ + DR & 88.7\textsubscript{0.5} & 16.6 & 36.0 & 22.8\textsubscript{5.9} & 23.1\textsubscript{5.5} \\
+\ + VER & 84.8\textsubscript{6.9} & 17.5 & 38.0 & 24.0\textsubscript{5.0} & 25.2\textsubscript{5.4} \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Ours, frozen generator}} \\
+FG\textsuperscript{$\dagger$} & 90.9\textsubscript{1.1} & 23.0 & 49.8 & 31.5\textsubscript{0.2} & 30.5\textsubscript{0.5} \\
+FG + PS & 91.8\textsubscript{0.4} & 25.0 & 54.2 & 34.2\textsubscript{0.1} & 50.9\textsubscript{0.3} \\
+\midrule
+Random selection & 74.1\textsubscript{0.6} & 9.2 & 20.0 & 12.6\textsubscript{0.1} & 7.6\textsubscript{0.1} \\
+Last 20\%, one block & -- & 12.6 & 27.2 & 17.2 & 43.0 \\
+\bottomrule
+\end{tabular}
+\caption{USR Movie Review, \TAIL{} window (the protocol of the published numbers, \S\ref{sec:protocol}). Fixed gen., Tuned gen.: frozen and fine-tuned generator. Ours and tuned: mean over three seeds (subscripts: standard deviation). NI\textsubscript{released}: with the alignment defect (App.~\ref{app:defects}); DR, VER: \S\ref{sec:setup}. Random selection: the FG+PS predictor given as many random single tokens. Last 20\%: selected without a model. \textsuperscript{$\dagger$}FG+PS evaluated with single tokens. \textsuperscript{$\ddagger$}Phrase selection only in the evaluation.}
+\label{tab:main}
+\end{table}
+
+\subsection{Main results}
+
+Under the published protocol (Table~\ref{tab:main}), the frozen generator alone is at least as plausible as the published fixed-generator row (F1 31.5 vs.\ 30.0, IOU-F1 30.5 vs.\ 29.9). Phrase selection adds 2.8 F1 and 20.5 IOU-F1 points. FG+PS improves on the best published model, the fine-tuned generator with NI, by 0.9 F1, 12.5 IOU-F1 and 3.9 accuracy points. The F1 margin, about one published standard deviation, is not significant (Welch's $t$-test: $p = 0.06$); the margins in IOU-F1 ($p < 0.001$) and accuracy ($p = 0.007$) are, but one block selected without a model also exceeds the published IOU-F1 (\S\ref{sec:ablations}). The predictor uses the rationale: random tokens lower its accuracy from 91.8 to 74.1.
+
+Trained and evaluated in \TAIL, our reproductions of the fine-tuned generator vary strongly between seeds: with NI, F1 ranges from 19.5 to 31.4 and comes close to the published 33.3 only in seed 3; without noise, it ranges from 17.2 to 23.3 (published: 27.6). Paired by seed (Table~\ref{tab:paired} in App.~\ref{app:paired}), NI raises F1 in every seed, by 5.1 points on average. With single tokens, the frozen generator varies little (F1 31.3 to 31.7) and is at least as plausible as A2R and A2R+NI in every seed (on average, by 12.1 and 7.0 F1 points). Phrase selection adds about three F1 points to every generator. FG+PS is more plausible than A2R+NI in every seed, by 9.8 F1 points on average. Accuracy rises by 3.2 points on average but falls by 0.9 in seed 3, where only phrase selection raises F1.
+
+NI as released varies almost as much between seeds (F1 23.3 to 32.5; Table~\ref{tab:paired-released}). It is more plausible than A2R in every seed, but less plausible than the frozen generator in two of three seeds and than FG+PS in every seed (by 6.6 points on average).
+
+Two other remedies that keep the generator fine-tuned do no better (App.~\ref{app:remedies}): DR and VER raise the F1 of A2R by 3.4 and 4.6 points on average, but by $-0.9$ to $+10.2$ and $-3.4$ to $+11.9$ between seeds; VER costs 4.4 accuracy points, and the encoding survives in five of their six runs. The frozen generator is more plausible than both in every seed, by 8.7 and 7.5 F1 points on average. In \HEAD{} (Table~\ref{tab:degeneration}), FG+PS beats every fine-tuned run trained there, by 6.3--14.6 F1 points.
+
+\subsection{Ablations}
+\label{sec:ablations}
+
+\paragraph{Window and selection.}
+The two factors add up (Table~\ref{tab:ablation} in App.~\ref{app:window}): \TAIL{} adds 3.3--3.6 F1 points and phrase selection 2.8--3.1. Spans grow from 1.9 words ($w = 1$) to 5.9 ($w = 5$) and 9.1 ($w = 9$), and IOU-F1 with them (30.5, 50.9, 60.4), while F1 peaks at $w = 5$ (34.2; $w = 9$: 33.3). IOU-F1 at threshold 0.1 rewards contiguity as such: the last 20\% of the window as one block reaches 43.0, above the best published model, with a token F1 of only 17.2. Token F1 is therefore our primary metric. The gain of \TAIL{} over \HEAD{} (1.7 to 3.6 F1 points) comes from the protocol, not the method: numbers are comparable only within one window.
+
+\paragraph{Noise and faithfulness.}
+Neither NI nor evidence noise improves FG+PS (App.~\ref{app:noise}); NI changes its F1 and IOU-F1 by less than 0.1 points, as \S\ref{sec:credit} predicts. For an independent classifier, the rationale of FG+PS alone retains 88\% of the gain in probability over an empty input, although A2R+NI is more comprehensive in its best seed (App.~\ref{app:faithfulness}).
+
+\subsection{MultiRC and FEVER}
+\label{sec:sentence}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+& \multicolumn{3}{c}{MultiRC} & \multicolumn{3}{c}{FEVER} \\
+\cmidrule(lr){2-4} \cmidrule(l){5-7}
+Model & Acc & F1 & Late & Acc & F1 & Late \\
+\midrule
+A2R & 65.9 & 23.9\textsubscript{0.4} & 12.0\textsubscript{2.9} & 84.8 & 37.6\textsubscript{1.9} & 4.2\textsubscript{0.8} \\
+\ + NI & 66.1 & 22.0\textsubscript{2.0} & 11.8\textsubscript{0.3} & 84.2 & 39.0\textsubscript{0.4} & 2.9\textsubscript{0.7} \\
+\ + NI\textsubscript{released} & 66.2 & 20.6\textsubscript{0.9} & 13.5\textsubscript{2.1} & 84.1 & 36.5\textsubscript{4.3} & 6.2\textsubscript{6.3} \\
+FG & 65.3 & 17.1\textsubscript{1.1} & 14.9\textsubscript{3.2} & 69.8 & 28.4\textsubscript{3.0} & 13.4\textsubscript{2.3} \\
+FG-X & 66.7 & 36.8\textsubscript{12.9} & 36.7\textsubscript{12.1} & 79.2 & 16.2\textsubscript{4.6} & 21.1\textsubscript{8.0} \\
+\ + PoE & 66.5 & 35.9\textsubscript{10.4} & 35.7\textsubscript{12.0} & 78.0 & 27.3\textsubscript{5.3} & 37.5\textsubscript{6.2} \\
+\midrule
+FG-R & 69.3 & 53.6\textsubscript{0.4} & 53.7\textsubscript{0.3} & 86.9 & 59.4\textsubscript{0.3} & 54.9\textsubscript{1.0} \\
+TG-R & 69.6 & 44.8\textsubscript{1.5} & 45.2\textsubscript{1.1} & 89.6 & 60.4\textsubscript{0.5} & 56.5\textsubscript{0.8} \\
+\midrule
+First 20\% & -- & 24.9 & 0.0 & -- & 39.5 & 0.0 \\
+BM25 & -- & 51.3 & 50.7 & -- & 51.1 & 41.4 \\
+Relevance & -- & 55.0 & 55.0 & -- & 54.6 & 43.2 \\
+Random & -- & 17.5 & 17.5 & -- & 19.8 & 15.3 \\
+\bottomrule
+\end{tabular}
+\caption{MultiRC and FEVER: accuracy and sentence-level F1 (mean over three seeds, subscripts: standard deviation; more in Table~\ref{tab:sentence-full}). Late: F1 on documents without an annotated sentence among the first 20\%. PoE: see text. FG-R, TG-R: relevance encoder, frozen or fine-tuned. The last four rows are untrained.}
+\label{tab:sentence}
+\end{table}
+
+In the ERASER tasks MultiRC \citep{khashabi-etal-2018-looking} and FEVER \citep{thorne-etal-2018-fever}, rationales are sentences that answer a query (a question with a candidate answer, or a claim). Models select the 20\% of sentences with the highest mean attention, and both predictors read the query. We fix four more defects of the released code (App.~\ref{app:sentence}).
+
+\paragraph{Evidence at the start.}
+The first 20\% of the sentences are at least as plausible as every run of A2R, with or without NI (Table~\ref{tab:sentence}). Where a FEVER document has one annotated sentence, A2R selects it in 94\% of the cases if it opens the document, but in 10\% if it comes third or later. On documents without an annotated sentence among the first 20\% (\emph{late evidence}; 59\% of MultiRC, 40\% of FEVER), all these runs are less plausible than random sentences. The published results fit this picture: with NI, macro F1 (App.~\ref{app:sentence}) is 23.8 and 39.5, for the first sentences 25.0 and 44.1. By seed, NI changes macro F1 by $-3.6$ to $+0.9$ points on MultiRC and $-0.2$ to $+3.4$ on FEVER (published: $+4.5$, $+2.8$).
+
+\paragraph{The query as a shortcut.}
+A BERT that reads only the query is 65.1\% accurate on MultiRC, within two points of every model with a BERT generator, and 79.6\% on FEVER, whose claims are known to reveal the label \citep{schuster-etal-2019-towards}: the label hardly rewards finding the evidence. FG, a linear scorer on frozen token states, is less plausible than A2R in every seed. FG-X encodes the query with each sentence separately, as in \citet{glockner-etal-2020-think}, and trains the same 2,307 parameters. On MultiRC, it finds late evidence in two of three seeds. On FEVER, it finds more of it in every seed (F1 on late evidence $+16.5$ points on average) if a product of experts (PoE; \citealp{clark-etal-2019-dont,karimi-mahabadi-etal-2020-end}) discounts in the generator's loss what the query alone reveals, but it stays below the first sentences overall. BM25, an untrained ranking by query overlap, beats every BERT generator in every seed.
+
+\paragraph{An encoder that knows relevance.}
+FG-R replaces the BERT encoder of FG-X by a small public cross-encoder \citep{nogueira-cho-2019-passage,wang-etal-2020-minilm} trained to rank passages for search queries on MS~MARCO \citep{bajaj-etal-2016-msmarco}. This is supervision that no other model here has, though not by rationales. Its own ranking, untrained on our tasks (\emph{Relevance}), already beats BM25. On average, FG-R is 1.4 F1 points below this ranking on MultiRC and 4.9 above it on FEVER. TG-R also fine-tunes the encoder. We fixed before the runs that freezing matters on a dataset only if TG-R is significantly less plausible than FG-R in all three seeds. It is on MultiRC (by 7.2, 10.4 and 9.0 points), but not on FEVER, where it is 0.9 points more plausible and 2.7 points more accurate on average. On MultiRC, fine-tuning fits the label better but finds less evidence, above all where other sentences match the answer's words best (App.~\ref{app:sentence}).
+
+% ===========================================================================
+\section{Discussion}
+\label{sec:discussion}
+% ===========================================================================
+
+\paragraph{What noise injection does.}
+NI cannot tell the generator which of its choices were implausible (\S\ref{sec:credit}), yet it made our fine-tuned generators more plausible in all four same-seed pairs, by 3.3 F1 points in \HEAD{} and by 2.4 to 8.1 in \TAIL. To see why, we give each trained predictor a random selection of the same size. A predictor that reads the words themselves still classifies many reviews correctly; one that reads an encoding finds no signal. The predictor of A2R is at chance (50.0--51.3\%) and assigns more than 98\% of the reviews to one class in all three seeds: it reads the label from which tokens are selected, not from their content. Noise on the selected words can break this encoding, close to the explanation of \citet{storek-etal-2023-unsupervised}, but does so only in seed 3 for NI as described (71.1\% accurate on random selections) and in seeds 2 and 3 for NI as released (67.9\%). Across the 15 fine-tuned runs trained in \TAIL{} without coupling, DR and VER included, plausibility tracks the encoding: F1 is 27.1 to 32.5 in the four runs whose predictor is at least 60\% accurate on random selections, and 16.3 to 27.9 (at most 24.1 in ten of eleven) in the others. The frozen generator prevents the encoding in every seed (FG+PS: 73.4--74.6\%), and NI then has no measurable effect (Table~\ref{tab:noise}). 
+
+\paragraph{When freezing helps.}
+Freezing is no general remedy. With the same encoder, it raises F1 on USR (by 12.1 points) and MultiRC (8.8, relevance encoder), changes little on HateXplain ($-0.8$, App.~\ref{app:hatexplain}) and FEVER ($-0.9$, relevance encoder), and lowers it where BERT reads whole MultiRC and FEVER inputs ($-6.9$ and $-9.3$). This pattern, which we saw only after the runs, suggests that freezing pays where the encoder already represents what the task needs and fitting the label pulls it away: on USR through an encoding, on MultiRC, where no predictor reads one (App.~\ref{app:sentence}), toward sentences matching the answer.
+
+\paragraph{Recommendations for evaluation.}
+We recommend reporting the truncation window, the averaging (micro or macro), the plausibility of a random selection, of a fixed position of the same size (the first sentences; for IOU-F1, one block) and, given a query, of an untrained ranking, the share of stopwords and punctuation, and the predictor's accuracy on random selections. The last can mislead on short texts: random selections from HateXplain posts \citep{mathew2021hatexplain} mostly miss the few informative words, so even a predictor that reads content is at chance (App.~\ref{app:hatexplain}). For micro averages, $R/P$ is a cheap check that two tables use the same window and selection rate.
+
+% ===========================================================================
+\section{Conclusion}
+% ===========================================================================
+
+Noise injection was proposed to keep powerful generators from producing implausible rationales. In BERT-A2R, it does not do so by steering the generator: the noise has no token-level path to it, adding one makes rationales less plausible, and the words selected on USR are at least as exposed to noise as random ones. Its benefit varies strongly between seeds, and the rationales are plausible only when the selection no longer encodes the label. On USR, freezing the generator's encoder prevents this encoding in every seed without noise; its rationales are more plausible on average than with noise injection or two other published remedies, and vary far less. Phrase selection adds about three F1 points to any generator there; together, the two improve on the published state of the art, which was measured on the end of each review. On MultiRC and FEVER, the first sentences are as plausible as fine-tuned BERT generators' selections, and untrained BM25 beats every BERT generator. A frozen encoder pretrained on search relevance beats BM25; fine-tuning it on the label costs 8.8 F1 points on MultiRC, but none on FEVER. We hope these results shift attention from perturbing the generator's training to detecting and limiting what a generator encodes in its choice of tokens.
+
+% ===========================================================================
+\section*{Limitations}
+% ===========================================================================
+
+\begin{itemize}
+  \setlength\itemsep{1pt}
+  \item \textbf{Scope.} We evaluate on English data, with BERT-base and, on MultiRC and FEVER, one relevance encoder. The gains of FG+PS are shown on USR Movie Review only. On HateXplain, whose posts are short, the frozen generator is no more plausible than the fine-tuned one, and phrase selection lowers its F1 by 5.3 points (App.~\ref{app:hatexplain}). On MultiRC and FEVER, a frozen BERT generator helps only if it reads the query with each sentence, on MultiRC in two of three seeds and on FEVER only on late evidence, and an untrained BM25 ranking is more plausible than every BERT generator (\S\ref{sec:sentence}). The relevance encoder does better, but it was trained on relevance labels, a form of supervision that the other models lack, and we tested one such encoder. When freezing helps (\S\ref{sec:discussion}) is a pattern over four datasets that we saw after the runs, not a prediction we tested. Other languages and encoders are untested. On FEVER, all 21 runs with a fine-tuned BERT generator reached our limit on the training time, and 16 of them were still improving; longer training could change their results.
+  \item \textbf{Other remedies.} We ran DR, VER and the coupling with one setting each (predictor learning rate $0.2$ times the generator's, 20\% of the selected tokens swapped, gate weight 1), fixed before the runs; other settings may work better. A2R with coupling also trains its predictor on whole selected words, as NI does, so its difference from A2R is not due to the coupling alone (App.~\ref{app:remedies}).
+  \item \textbf{Seeds.} Our main model, the fine-tuned models trained in \TAIL, the other remedies and all models on MultiRC, FEVER and HateXplain are averaged over three seeds (the F1 of FG-X on MultiRC ranges from 21.8 to 44.8), the noise variants over two, and the runs trained in \HEAD{} and the independent classifiers are single runs (the classifier's training was not exactly repeatable across sessions); differences below one point, such as the effect of evidence noise or the F1 margin over the best published model, are within seed variation.
+  \item \textbf{Reproduction.} Our fine-tuned reproductions vary far more between seeds than the published runs and fall short of them on average, with or without the alignment defect of the released code (App.~\ref{app:defects}): F1 19.5 to 31.4 (mean 24.5) as described and 23.3 to 32.5 (mean 27.6) as released, against 33.3 with a published standard deviation of 0.8. The released code cannot have produced the published numbers as is: it crashes before computing the word statistics, lacks a file that training with noise requires, and keeps the beginning of each review. The published runs therefore used a setup we could not recover, including how the replacement probabilities were computed and in which window the models were trained; they also report five seeds to our three, select the checkpoint with the lowest validation loss rather than the last one in which both validation losses improved, and ran on different hardware. On MultiRC and FEVER, whose published numbers we read as macro averages (App.~\ref{app:sentence}), our runs without noise are more plausible than the published ones (macro F1 24.0 and 41.9 vs.\ 19.3 and 36.7), and our runs with NI are less plausible on MultiRC (22.1 vs.\ 23.8) and more plausible on FEVER (43.3 vs.\ 39.5).
+  \item \textbf{Test-set diagnostics.} USR has no annotated development set, so the diagnostic experiments that informed the window size and noise level used a subset of the annotated test reviews; to limit the effect of this choice, we report every window we tried. The pilot in which we chose the learning rate of the frozen generator on HateXplain, by the loss on held-out training posts, also measured F1 on the test posts (App.~\ref{app:hatexplain}).
+  \item \textbf{Truncation and budget.} Because of BERT's 512-token limit, the windows lose 46\% (\HEAD) and 32\% (\TAIL) of the human rationales; long-document encoders would remove this confound. The selection budget is fixed at 20\% of the tokens, while the number of words that express the label varies between reviews.
+  \item \textbf{Plausibility.} We measure plausibility as agreement with human annotations, which are themselves inconsistent between reviews \citep{storek-etal-2023-unsupervised}; we did not run a human evaluation.
+\end{itemize}
+
+\section*{Ethics Statement}
+
+Selective rationales are faithful by construction, but plausible rationales can still make users over-trust a model; a rationale shows what the model used, not that the decision is right. A rationale can also mislead in a less visible way: the predictor may read the label from which tokens are selected rather than from their content (\S\ref{sec:discussion}), which a random-selection test can reveal. We use public datasets of movie reviews, reading passages, Wikipedia text and social-media posts. The posts, from HateXplain, contain hate speech; we quote none of them and report only aggregate results. Reducing the trainable parameters of the generator lowers the compute needed to train rationalization models.
+
+\bibliography{references}
+
+\appendix
+
+% ===========================================================================
+\section{Defects in the Released Code}
+\label{app:defects}
+% ===========================================================================
+
+We found four defects in the released implementation of \citet{storek-etal-2023-unsupervised} and fixed them in our code; each fix can be switched off to reproduce the original behavior.
+\begin{enumerate}
+  \setlength\itemsep{1pt}
+  \item The script that computes word statistics crashed before writing its output.
+  \item Training with noise required a file of replacement probabilities for the validation set that no script created.
+  \item \textbf{Alignment.} BERT adds a \texttt{[CLS]} token at the start of every input. The generator's selection leaves it out, so its first entry is the first token of the review, but the list that maps tokens to words still starts with \texttt{[CLS]}. When noise was injected, the released code lined up the two without removing \texttt{[CLS]}, so each selected token was matched to the word one position earlier: the rationale-based predictor received the word \emph{before} each selected token. For example, if the generator selects \emph{bad} and \emph{good} in ``the plot was bad but the story was good'', the predictor is trained on \emph{was} and \emph{was}. This affects training only; at validation and test time, the predictor receives the selected tokens. With the same seed, the defect changed the F1 of NI from 19.6 to 24.7 in \HEAD{} (seed 1, Table~\ref{tab:degeneration}) and, in \TAIL, from 19.5, 22.5 and 31.4 to 23.3, 32.5 and 27.1 in seeds 1 to 3 (Table~\ref{tab:paired-released}). We call NI with the fix \emph{NI as described} (+NI) and NI with the defect \emph{NI as released} (+NI\textsubscript{released}).
+  \item \textbf{Faithfulness.} Comprehensiveness and sufficiency applied a sigmoid to values that were already probabilities, which maps every probability into $[0.5, 0.73]$. We report both scales (Table~\ref{tab:faithfulness}).
+\end{enumerate}
+The pinned tokenizer of the released code truncates long reviews from the right, i.e.\ it keeps the beginning (\HEAD). App.~\ref{app:sentence} lists further defects in the code for MultiRC and FEVER.
+
+Two deviations from Eqs.~\ref{eq:la}--\ref{eq:lr} remain in our code, as in the released code, and affect all models alike. The cross-entropy is applied to the predicted probabilities as if they were logits. The closeness term is $\frac{1}{2}\big[\mathrm{KL}(M \,\|\, \hat{y}^a) + \mathrm{KL}(M \,\|\, \hat{y}^r)\big]$ with $M = (\hat{y}^a + \hat{y}^r)/2$, which differs from the Jensen--Shannon divergence in the direction of the KL terms, and it is summed over the batch while the cross-entropy is averaged; with batch size 16, its effective weight is therefore 1.6 per review rather than $\lambda = 0.1$.
+
+% ===========================================================================
+\section{Paired Comparisons}
+\label{app:paired}
+% ===========================================================================
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+& \multicolumn{2}{c}{Seed 1} & \multicolumn{2}{c}{Seed 2} & \multicolumn{2}{c}{Seed 3} & Mean \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(l){8-8}
+Difference & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Token F1}} \\
+A2R+NI $-$ A2R & 2.37 & 1.93, 2.82 & 4.85 & 4.51, 5.20 & 8.09 & 7.34, 8.85 & 5.10 \\
+FG $-$ A2R & 14.27 & 13.67, 14.88 & 13.58 & 13.00, 14.18 & 8.37 & 7.68, 9.06 & 12.08 \\
+FG $-$ A2R+NI & 11.91 & 11.16, 12.65 & 8.73 & 8.13, 9.36 & 0.28 & $-$0.11, 0.67 & 6.97 \\
+\addlinespace
+A2R+PS $-$ A2R & 4.65 & 4.31, 4.98 & 2.57 & 2.28, 2.87 & 1.89 & 1.68, 2.09 & 3.03 \\
+A2R+NI+PS $-$ A2R+NI & 2.27 & 2.05, 2.50 & 2.11 & 1.90, 2.31 & 3.26 & 3.05, 3.47 & 2.55 \\
+FG+PS $-$ FG & 2.95 & 2.70, 3.19 & 2.91 & 2.66, 3.16 & 2.48 & 2.23, 2.73 & 2.78 \\
+\addlinespace
+FG+PS $-$ A2R+NI & 14.86 & 14.07, 15.65 & 11.65 & 10.98, 12.32 & 2.76 & 2.32, 3.21 & 9.76 \\
+FG+PS $-$ A2R+NI+PS & 12.58 & 11.68, 13.49 & 9.54 & 8.80, 10.30 & $-$0.50 & $-$0.98, $-$0.01 & 7.21 \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Accuracy}} \\
+A2R+NI $-$ A2R & $-$1.95 & $-$3.30, $-$0.60 & $-$1.50 & $-$3.10, 0.10 & 1.85 & 0.55, 3.15 & $-$0.53 \\
+FG $-$ A2R & 1.45 & 0.00, 2.95 & 4.55 & 2.90, 6.20 & $-$0.85 & $-$2.20, 0.55 & 1.72 \\
+FG $-$ A2R+NI & 3.40 & 1.85, 4.95 & 6.05 & 4.45, 7.70 & $-$2.70 & $-$4.05, $-$1.40 & 2.25 \\
+\addlinespace
+A2R+PS $-$ A2R & $-$23.50 & $-$26.00, $-$20.95 & $-$1.80 & $-$3.20, $-$0.45 & $-$1.25 & $-$2.50, 0.00 & $-$8.85 \\
+A2R+NI+PS $-$ A2R+NI & $-$4.30 & $-$6.20, $-$2.35 & $-$2.25 & $-$3.90, $-$0.55 & $-$0.15 & $-$0.65, 0.35 & $-$2.23 \\
+FG+PS $-$ FG & 0.90 & $-$0.20, 1.95 & 0.15 & $-$1.00, 1.30 & 1.80 & 0.75, 2.90 & 0.95 \\
+\addlinespace
+FG+PS $-$ A2R+NI & 4.30 & 2.85, 5.75 & 6.20 & 4.70, 7.75 & $-$0.90 & $-$2.15, 0.40 & 3.20 \\
+FG+PS $-$ A2R+NI+PS & 8.60 & 6.90, 10.25 & 8.45 & 6.70, 10.20 & $-$0.75 & $-$2.00, 0.50 & 5.43 \\
+\bottomrule
+\end{tabular}
+\caption{Paired differences between models trained with the same seed, evaluated in \TAIL{} (percentage points; 95\% confidence intervals from a paired bootstrap over the 2,000 test reviews with 10,000 resamples; Mean: over the three seeds). FG: the FG+PS model evaluated with single-token selection. +PS on a fine-tuned model: phrase selection at evaluation only. The accuracy differences of these rows and of FG include a predictor evaluated with a selection it was not trained with.}
+\label{tab:paired}
+\end{table*}
+
+Table~\ref{tab:paired} compares models of Table~\ref{tab:main} that were trained with the same seed. NI makes the fine-tuned generator more plausible in all three seeds, but by different amounts: in seeds 1 and 2, A2R+NI remains far less plausible than the frozen generator; in seed 3, it is as plausible, and FG+PS owes its gain over A2R+NI to phrase selection. Applied at evaluation, phrase selection costs the predictors of A2R and A2R+NI accuracy, most for A2R in seed 1 (23.5 points); for NI as released, it raises accuracy by 1.25 points on average (Table~\ref{tab:paired-released}). In \HEAD{} (seed 1, Table~\ref{tab:degeneration}), NI raises F1 by 3.27 points (2.10 to 4.43) and lowers accuracy by 2.95 points (1.30 to 4.65).
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+& \multicolumn{2}{c}{Seed 1} & \multicolumn{2}{c}{Seed 2} & \multicolumn{2}{c}{Seed 3} & Mean \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(l){8-8}
+Difference & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Token F1}} \\
+A2R+NI\textsubscript{rel} $-$ A2R+NI & 3.79 & 3.46, 4.13 & 9.99 & 9.39, 10.59 & $-$4.32 & $-$4.74, $-$3.90 & 3.15 \\
+A2R+NI\textsubscript{rel} $-$ A2R & 6.16 & 5.73, 6.58 & 14.84 & 14.27, 15.40 & 3.77 & 2.93, 4.61 & 8.26 \\
+FG $-$ A2R+NI\textsubscript{rel} & 8.12 & 7.47, 8.76 & $-$1.26 & $-$1.60, $-$0.90 & 4.60 & 4.15, 5.05 & 3.82 \\
+\addlinespace
+A2R+NI\textsubscript{rel}+PS $-$ A2R+NI\textsubscript{rel} & 1.97 & 1.77, 2.18 & 2.86 & 2.67, 3.05 & 3.11 & 2.89, 3.32 & 2.65 \\
+FG+PS $-$ A2R+NI\textsubscript{rel} & 11.07 & 10.39, 11.75 & 1.66 & 1.24, 2.07 & 7.08 & 6.59, 7.59 & 6.60 \\
+FG+PS $-$ A2R+NI\textsubscript{rel}+PS & 9.09 & 8.33, 9.87 & $-$1.20 & $-$1.64, $-$0.76 & 3.97 & 3.44, 4.53 & 3.95 \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Accuracy}} \\
+A2R+NI\textsubscript{rel} $-$ A2R+NI & $-$1.95 & $-$3.40, $-$0.45 & 6.45 & 4.90, 8.05 & $-$8.95 & $-$10.75, $-$7.15 & $-$1.48 \\
+A2R+NI\textsubscript{rel} $-$ A2R & $-$3.90 & $-$5.35, $-$2.45 & 4.95 & 3.30, 6.60 & $-$7.10 & $-$9.00, $-$5.20 & $-$2.02 \\
+FG $-$ A2R+NI\textsubscript{rel} & 5.35 & 3.65, 7.05 & $-$0.40 & $-$1.55, 0.80 & 6.25 & 4.25, 8.30 & 3.73 \\
+\addlinespace
+A2R+NI\textsubscript{rel}+PS $-$ A2R+NI\textsubscript{rel} & 1.25 & $-$0.05, 2.55 & $-$0.60 & $-$1.30, 0.10 & 3.10 & 2.20, 4.05 & 1.25 \\
+FG+PS $-$ A2R+NI\textsubscript{rel} & 6.25 & 4.70, 7.85 & $-$0.25 & $-$1.45, 0.95 & 8.05 & 6.30, 9.80 & 4.68 \\
+FG+PS $-$ A2R+NI\textsubscript{rel}+PS & 5.00 & 3.50, 6.55 & 0.35 & $-$0.85, 1.55 & 4.95 & 3.35, 6.55 & 3.43 \\
+\bottomrule
+\end{tabular}
+\caption{Paired differences involving NI as released (A2R+NI\textsubscript{rel}, with the alignment defect), evaluated in \TAIL{} as in Table~\ref{tab:paired}. A2R+NI is NI as described.}
+\label{tab:paired-released}
+\end{table*}
+
+Table~\ref{tab:paired-released} compares NI as released with the other models trained with the same seed. The defect changes F1 by $-4.3$ to $+10.0$ points and accuracy by $-9.0$ to $+6.5$ points. NI as released is more plausible than A2R in every seed and less plausible than the frozen generator in seeds 1 and 3. FG+PS is more plausible than NI as released in every seed, and than NI as released with phrase selection in seeds 1 and 3. In \HEAD{} (seed 1, both trained in \HEAD), the defect raises F1 by 5.03 points (4.64 to 5.42) and lowers accuracy by 3.40 points (1.55 to 5.20).
+
+% ===========================================================================
+\section{Noise on the Frozen Generator}
+\label{app:noise}
+% ===========================================================================
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Model & Acc & P & R & F1 & IOU & Stop \\
+\midrule
+FG + PS & 92.0 & 25.1 & 54.3 & 34.3 & 50.8 & .40 \\
+\ + NI ($p = 0.2$) & 91.6 & 25.1 & 54.3 & 34.3 & 50.8 & .42\textsuperscript{$\ddagger$} \\
+\ + EN ($p = 0.3$) & 91.1 & 25.0 & 54.1 & 34.2 & 50.1 & .35 \\
+\bottomrule
+\end{tabular}
+\caption{Noise on top of FG+PS, \TAIL. Every row is the mean over seeds 1 and 2, so each noise run is compared with FG+PS trained with the same seed (FG+PS over three seeds: Table~\ref{tab:main}). Stop: share of stopwords and punctuation among single-token selections, i.e.\ where the generator's attention peaks. \textsuperscript{$\ddagger$}Seed 1 only.}
+\label{tab:noise}
+\end{table}
+
+Table~\ref{tab:noise} adds noise to FG+PS. Because training is deterministic given the seed (App.~\ref{app:training}), we take each noise run to differ from FG+PS with the same seed only by the noise. In both seeds, FG+PS+NI reaches the F1 of FG+PS with the same seed to within 0.04 points and its IOU-F1 to within 0.07, while the two seeds of FG+PS differ by 0.2 and 0.6 points. NI changes only the accuracy of the rationale-based predictor, by $-0.85$ and $-0.05$ points. Noise on the evidence does reach the generator: its attention exposure falls to 0.83 in both seeds, against 0.89--0.92 in a run whose controller kept the noise level at 0.04--0.06, and in both seeds its single-token selections contain fewer stopwords and punctuation than without noise (38\% vs.\ 42\% and 33\% vs.\ 38\%). Yet its F1 changes by $+0.3$ and $-0.4$ points in the two seeds, and its accuracy falls by 0.80 and 0.95 points. On cached states (App.~\ref{app:diagnostics}), the useful range of the evidence-noise level is narrow: F1 improves by up to two points up to $p = 0.5$, degrades at $p = 0.7$ and collapses at $p = 1$. In the full pipeline, a controller that held the attention exposure at 0.9 kept the noise level at 0.06 or below, because the generator's exposure already sits near that target without noise (0.93 at $p = 0$ on cached states).
+
+% ===========================================================================
+\section{Identifying the Evaluation Window}
+\label{app:window}
+% ===========================================================================
+
+With the same selection rate for every model, micro precision $P = \mathrm{TP}/S$ and recall $R = \mathrm{TP}/G$, where $S$ is the number of selected tokens and $G$ the number of annotated tokens inside the window. Hence
+\begin{equation}
+  \frac{R}{P} = \frac{S}{G} \approx \frac{0.2}{\rho},
+\end{equation}
+where $\rho$ is the share of annotated tokens in the window. The ratio does not depend on the model. On the test set, $\rho = 7.3\%$ in \HEAD{} and $9.2\%$ in \TAIL, so $R/P \approx 2.73$ and $2.16$. Table~\ref{tab:rp} compares the measured ratios with the published ones. The test requires micro averages: with $S$ and $G$ fixed, micro F1 is the harmonic mean of $P$ and $R$, also for means over runs, which holds for all four published USR rows up to rounding. The published rows for MultiRC and FEVER are macro averages, to which the test does not apply (App.~\ref{app:sentence}).
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Source & P & R & $R/P$ \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Published}} \\
+Fixed gen. & 21.9 & 47.4 & 2.16 \\
+Fixed gen.\ + NI & 22.3 & 48.2 & 2.16 \\
+Tuned gen. & 20.2 & 43.7 & 2.16 \\
+Tuned gen.\ + NI & 24.4 & 52.7 & 2.16 \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Ours}} \\
+\HEAD{} (38) & 10.5--21.7 & 28.8--59.4 & 2.735 \\
+\TAIL{} (93) & 7.1--25.9 & 15.5--56.0 & 2.164--2.165 \\
+\bottomrule
+\end{tabular}
+\caption{The ratio of recall to precision identifies the window (Fixed gen., Tuned gen.: as in Table~\ref{tab:main}). In parentheses: number of our evaluations, which span fine-tuned and frozen generators, single tokens, phrases and random selections.}
+\label{tab:rp}
+\end{table}
+
+Table~\ref{tab:ablation} evaluates the FG+PS model under each window and selection (\S\ref{sec:ablations}); its rows with $w = 1$ and $w = 5$ also appear in Tables~\ref{tab:degeneration} and~\ref{tab:main}. A frozen generator trained with single tokens (\TAIL, seed 3) has the same F1 as the FG+PS model evaluated with them (31.7), and its predictor is 1.2 points more accurate.
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+Window & Selection & Acc & P & R & F1 & IOU \\
+\midrule
+\HEAD & $w = 1$ & 87.1 & 19.0 & 52.0 & 27.8 & 27.0 \\
+\HEAD & $w = 5$ & 88.4 & 21.1 & 57.8 & 31.0 & 46.8 \\
+\TAIL & $w = 1$ & 90.9 & 23.0 & 49.8 & 31.5 & 30.5 \\
+\TAIL & $w = 5$ & \textbf{91.8} & \textbf{25.0} & \textbf{54.2} & \textbf{34.2} & 50.9 \\
+\TAIL & $w = 9$ & 91.1 & 24.3 & 52.6 & 33.3 & \textbf{60.4} \\
+\bottomrule
+\end{tabular}
+\caption{The FG+PS model evaluated under each window and selection (mean over three seeds; standard deviation at most 0.2 for F1, 0.5 for IOU-F1 and 1.1 for accuracy; bold: best in \TAIL). The window and the selection add up; IOU-F1 keeps growing with $w$ while F1 peaks at $w = 5$.}
+\label{tab:ablation}
+\end{table}
+
+% ===========================================================================
+\section{Diagnostic Experiments on Cached States}
+\label{app:diagnostics}
+% ===========================================================================
+
+To test generator variants quickly, we encode a fixed random sample of 2,000 training reviews and 1,000 annotated test reviews once (drawn with NumPy seed 0) and keep the hidden states: layers 0, 4, 8 and 12 of the pretrained \texttt{bert-base-uncased} in \HEAD, its layer 12 in \TAIL, and layers 0 and 12 of a BERT fine-tuned on IMDb (\texttt{textattack/bert-base-uncased-imdb}, \citealp{morris-etal-2020-textattack}) in \HEAD. On these states we train the generator's two linear heads (scorer and attention-based classifier) with Adam (learning rate $2 \cdot 10^{-3}$, batch size 32, 20 epochs) on the cross-entropy of Eq.~\ref{eq:la}; no rationale-based predictor is involved, so there is no closeness term and the selection does not affect training. Attention and selection cover the real tokens of a review (\texttt{[CLS]}, \texttt{[SEP]} and padding excluded), accuracy is that of the attention-based predictor, and the other metrics are computed as in the full pipeline (App.~\ref{app:definitions}); phrase selection ($w = 5$) is applied at evaluation. All results of the heads are means over three seeds. The code is part of our release (\texttt{model/cached\_states.py}); all runs took about 1.3 hours on a laptop (Apple M4).
+
+\paragraph{Check against the full pipeline.}
+Trained with the pipeline's learning rate ($2 \cdot 10^{-5}$), batch size (16) and number of updates (12,500), the heads reach F1 31.1 and 34.0 in \TAIL{} for single tokens and phrases, against 31.5 and 34.2 for the full pipeline (Table~\ref{tab:main}), and IOU-F1 30.0 and 50.7, against 30.5 and 50.9: the setup predicts the full pipeline.
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+& \multicolumn{3}{c}{Attention allowed on} \\
+\cmidrule(l){2-4}
+Layer-12 states & all tokens & \shortstack{stopwords and\\punctuation} & \shortstack{content\\words} \\
+\midrule
+Pretrained & 83.7 & 83.2 & 82.9 \\
+Fine-tuned on IMDb & 90.6 & 90.3 & 90.4 \\
+\bottomrule
+\end{tabular}
+\caption{Accuracy of the attention-based predictor when its attention is restricted to stopwords and punctuation or to content words (\HEAD, mean over three seeds). The label is available at almost any position.}
+\label{tab:restricted}
+\end{table}
+
+\paragraph{The label is available everywhere.}
+Table~\ref{tab:restricted} shows that the attention-based predictor classifies almost as well from stopwords and punctuation as from all tokens. With free attention, heads on pretrained layer-12 states select single tokens of which 42\% are stopwords and punctuation (F1 25.1 in \HEAD), and phrase selection raises F1 to 28.6. Heads on fine-tuned states select 41\% stopwords and punctuation (F1 26.6), and phrase selection adds less (27.3). Lower layers of the pretrained encoder give lower F1 (14.6, 17.6, 23.8 and 25.1 for layers 0, 4, 8 and 12).
+
+\paragraph{The choice of tokens carries the label.}
+A scorer on fine-tuned layer-12 states that pools layer-0 embeddings as evidence reaches 89.8\% accuracy (F1 18.6; 48\% stopwords and punctuation). With its attention restricted to stopwords and punctuation, whose layer-0 embeddings depend only on the token and its position, it still reaches 89.5\%; a scorer that reads layer-0 embeddings as well, and so chooses these tokens without seeing the rest of the review, reaches 61.1\% (\S\ref{sec:anywhere}).
+
+\paragraph{How much the rationale can carry.}
+The IMDb-fine-tuned classifier reaches 95.5\% accuracy on the annotated words inside the \HEAD{} window alone (35 wordpieces on average) and 89.3\% on the full reviews in \HEAD, on the same 1,000 test reviews: a plausible rationale is enough to classify, so better rationales can also raise accuracy. The classifier was fine-tuned on inputs of at most 128 wordpieces.
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+& & \multicolumn{2}{c}{\HEAD, $w = 1$} & \multicolumn{3}{c}{\TAIL, $w = 5$} \\
+\cmidrule(lr){3-4} \cmidrule(l){5-7}
+$p$ & $E$ & F1 & Acc & F1 & IOU & Acc \\
+\midrule
+0 & .93 & 25.1\textsubscript{0.1} & 83.7 & 32.4\textsubscript{0.5} & 48.8 & 87.6 \\
+0.1 & .94 & 25.5\textsubscript{0.4} & 84.3 & 32.3\textsubscript{0.3} & 49.0 & 88.4 \\
+0.2 & .95 & 26.2\textsubscript{0.4} & 85.2 & 33.2\textsubscript{0.3} & 50.1 & 88.9 \\
+0.3 & .96 & 26.8\textsubscript{0.2} & 85.1 & 33.4\textsubscript{0.2} & 50.2 & 89.1 \\
+0.5 & .93 & 26.9\textsubscript{0.5} & 85.4 & 34.0\textsubscript{0.2} & 50.7 & 88.7 \\
+0.7 & .83 & 24.2\textsubscript{0.5} & 83.4 & 31.8\textsubscript{0.6} & 46.5 & 88.3 \\
+1.0 & .59 & 15.5\textsubscript{1.2} & 70.8 & 18.2\textsubscript{1.1} & 25.7 & 74.0 \\
+\bottomrule
+\end{tabular}
+\caption{Evidence noise on frozen pretrained states (layer 12, mean over three seeds; subscripts: standard deviation). $E$: attention exposure in the last epoch of training in \HEAD.}
+\label{tab:en-sweep}
+\end{table}
+
+\paragraph{Evidence noise.}
+Table~\ref{tab:en-sweep} varies the level of evidence noise on the frozen pretrained states. A mild level ($p = 0.3$--$0.5$) adds one to two F1 points and one to two accuracy points; stronger noise collapses the attention onto the words the noise spares. On fine-tuned states, evidence noise does not help ($p = 0$: F1 26.6; $p = 0.3$: 26.6; $p = 1$: 13.7).
+
+% ===========================================================================
+\section{Training Details}
+\label{app:training}
+% ===========================================================================
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{4.1cm}@{}}
+\toprule
+Encoder & \texttt{bert-base-uncased} (generator of FG-R and TG-R: \texttt{ms-marco-MiniLM-L6-v2}) \\
+Optimizer & Adam, learning rate $2 \cdot 10^{-5}$ (DR: $4 \cdot 10^{-6}$ for the rationale-based predictor; FG-R, TG-R and FG on HateXplain: $10^{-3}$ for the scorer $w$ and the classifier $W$) \\
+Batch size & 16 \\
+Epochs, patience & 5, 2 (HateXplain: 30, 2) \\
+Selection rate $k$ & 20\% (HateXplain: 10\%) \\
+Closeness $\lambda$ & 0.1 (effective 1.6; App.~\ref{app:defects}) \\
+Maximum length & 512 wordpieces \\
+Window $w$ & 5 (HateXplain: 3) \\
+Noise level & NI: $p = 0.2$ (USR, HateXplain), 0.3 (MultiRC), 0.05 (FEVER); EN: $p = 0.3$ \\
+Trainable parameters & generator: 2,307 (FG, FG-X), 1,155 (FG-R), 22.7M (TG-R) or 109.5M (fine-tuned BERT); rationale-based predictor: 109.5M \\
+Independent classifier & \texttt{bert-base-uncased} on full reviews in \TAIL, same optimizer, batch size, epochs and patience; 94.0\% and 93.7\% test accuracy (two instances) \\
+Hardware & one NVIDIA T4 (16 GB) per run \\
+Time per run & USR: FG 3.5--4.6 h (0.7--0.9 h per epoch), fine-tuned 4.0--8.3 h (1.3--1.8 h per epoch); MultiRC and FEVER: App.~\ref{app:sentence} \\
+\bottomrule
+\end{tabular}
+\caption{Hyperparameters and compute.}
+\label{tab:hyper}
+\end{table}
+
+Table~\ref{tab:hyper} lists our settings. Training is deterministic given the seed: re-running FG+PS with seed 2 in another session reproduced every training loss and every per-review result. All rationalization models on USR share this code path, so we take two models trained with the same seed to differ only by their configuration (MultiRC and FEVER: App.~\ref{app:sentence}). We compare such pairs with a paired bootstrap over the 2,000 test reviews (10,000 resamples; on MultiRC and FEVER over whole documents, App.~\ref{app:definitions}) and report 95\% confidence intervals. The scorer and the classifier of FG-R, TG-R and, on HateXplain, FG learn at $10^{-3}$, because $2 \cdot 10^{-5}$ proved too slow for the frozen generator on HateXplain (App.~\ref{app:hatexplain}). On USR, it is not too slow: in a pilot on cached states of 1,000 training and 400 test reviews, in which only the two linear layers were trained, without the closeness term, FG reaches a token F1 of 30.9 to 31.4 at $2 \cdot 10^{-5}$ after as many updates as five epochs, and of 29.1 to 30.3 at $10^{-3}$. The independent classifier is a BERT-base fine-tuned on the training reviews in \TAIL{} with the same optimizer, batch size and early stopping (seed 3). Unlike FG+PS, its training was not exactly repeatable across sessions: the two instances we trained reach 94.0\% and 93.7\% test accuracy. Training and evaluation ran on Kaggle notebooks with two T4 GPUs, one run per GPU. The runs reported in this paper took about 190 GPU hours on USR, 485 on MultiRC and FEVER and 3 on HateXplain. We use BERT (Apache 2.0), the USR Movie Review benchmark (MIT), the ERASER versions of Movie Reviews, MultiRC and FEVER (Apache 2.0), the IMDb reviews of \citet{maas-etal-2011-learning} (no license known) and the released code of \citet{storek-etal-2023-unsupervised} (MIT), on which our code builds; these dataset and model licenses are as listed by \citet{storek-etal-2023-unsupervised}. HateXplain \citep{mathew2021hatexplain} is released under the MIT license and the relevance encoder of FG-R and TG-R under Apache 2.0; the MS~MARCO data it was trained on are intended for non-commercial research. We use all of them for research purposes consistent with their release. The TextAttack IMDb model \citep{morris-etal-2020-textattack} has no license on its model card; the TextAttack library is released under the MIT license.
+
+% ===========================================================================
+\section{How the Reported Quantities Are Computed}
+\label{app:definitions}
+% ===========================================================================
+
+All quantities are computed by the code we release, on the 2,000 test reviews (on 1,000 of them in App.~\ref{app:diagnostics}); App.~\ref{app:sentence} describes MultiRC and FEVER, App.~\ref{app:hatexplain} HateXplain. Tables report means over seeds with sample standard deviations; differences are computed from unrounded values.
+
+\paragraph{Data.} Words are the tokens of the dataset files and wordpieces those of the \texttt{bert-base-uncased} tokenizer. A review exceeds the limit if not all of its words fit into 512 wordpieces, \texttt{[CLS]} and \texttt{[SEP]} included. Human-rationale statistics (\S\ref{sec:setup}) count all annotated words of the test reviews, and spans are the annotated word ranges.
+
+\paragraph{Evaluation window.} \HEAD{} and \TAIL{} keep the first or the last 510 wordpieces of a review, plus \texttt{[CLS]} and \texttt{[SEP]}. The share of annotated words that survive truncation (54\% and 68\%) counts the annotated words inside the window.
+
+\paragraph{Plausibility.} Token precision, recall and F1 are micro-averaged over the reviews at the wordpiece level, inside the window: a wordpiece counts as annotated if its word is, and selected \texttt{[SEP]} or padding tokens count as false positives, as in the released code. IOU-F1 also follows the released code: spans are maximal runs of selected or of annotated wordpieces, a selected span is matched if its intersection over union with some annotated span is at least 0.1, and precision and recall divide the number of wordpieces in matched selected spans by the number of selected and of annotated wordpieces.
+
+\paragraph{Selections.} A word counts as selected if any of its wordpieces is. The share of stopwords and punctuation (Stop) is the share of selected words, each counted once per review, that are in a fixed list of 133 stopwords (English function words and clitics such as \emph{'s}; negations excluded, since they carry sentiment) or consist of punctuation only; for human rationales, it is the share of annotated words. Spans are maximal runs of consecutive selected words, and the mean span length is the number of selected words divided by the number of spans. Single-token selections are those with $w = 1$.
+
+\paragraph{Random selections.} The random row of Table~\ref{tab:degeneration} gives the expected scores of selecting 20\% of the wordpieces uniformly at random: precision equals the share of annotated wordpieces in the window and recall equals 20\%. Elsewhere, a random selection draws 20\% of the real tokens of a review uniformly at random (within one token of the model's selection), and gives them to the model's rationale-based predictor; \S\ref{sec:discussion} reports the predictor's accuracy on these selections and the share of reviews it assigns to its more frequent predicted class.
+
+\paragraph{One block.} The row \emph{Last 20\%, one block} of Table~\ref{tab:main} selects the last $\operatorname{round}(0.2\,T)$ tokens of the window, as many as the models. IOU-F1 favors such a block because a matched span counts with all its wordpieces: the block holds 98 wordpieces on average, so an annotated phrase of about ten inside it is enough for an IoU of 0.1. This happens in 32\% of the reviews. The first 20\% of the window reach a token F1 of 9.5 and an IOU-F1 of 24.3.
+
+\paragraph{Exposure.} During training with NI, the exposure of a rationale is the mean replacement weight $r$ (Eq.~\ref{eq:r}) of its distinct words (for NI as released, of the words the predictor receives), averaged over the reviews of a batch and over the steps of an epoch; we report the last epoch unless stated otherwise. The runs trained in \HEAD{} did not log the exposure; for them, we divide the share of replaced words by $p$, which equals the exposure in expectation as long as $p\,r_i \le 1$. The attention exposure $E = \sum_i a_i r_i$ (\S\ref{sec:en}) is averaged in the same way.
+
+\paragraph{Faithfulness.} For the rationale-based predictor, comprehensiveness and sufficiency are the drops in the probability of the gold label when the rationale is removed or kept alone; the sigmoid scale applies a sigmoid to these probabilities first, as the released code does. The independent classifier uses the probability of the class it predicts from the full review. Its raw and normalized scores \citep{carton-etal-2020-evaluating} use the rationale at the trained selection rate, the normalized ones only on the reviews on which this probability exceeds that of the empty input (\texttt{[CLS]} \texttt{[SEP]}), and its AOPC averages the scores at selection rates of 1, 5, 10, 20 and 50\%.
+
+\paragraph{Statistics.} A paired comparison resamples the test reviews with replacement (10,000 resamples, NumPy seed 0) and recomputes, for both models, micro F1 from the summed counts or accuracy from the per-review correctness; its interval spans the 2.5th to 97.5th percentiles of the differences. On MultiRC and FEVER, we resample whole documents, each with all its examples: the 4,848 and 6,111 test examples are built on only 83 and 614 documents, and examples built on the same document are not independent, since they share its text and often their annotated sentences. The intervals of Tables~\ref{tab:sentence-paired} and~\ref{tab:sentence-paired-new} are 2.3 (MultiRC) and 1.7 times (FEVER) as wide, at the median, as with single examples resampled, and 12 of their 72 rows lose significance in one seed. The test texts of USR and HateXplain are distinct except for one pair each. Comparisons with published results use a two-sided Welch's $t$-test on our mean and standard deviation over three seeds and the published mean and standard deviation over five seeds.
+
+\paragraph{Run times.} A run's time is the difference between the time stamps of its configuration and result files, so it includes the test evaluation. Per-epoch times divide the time until the last validation by the number of epochs, so they exclude the test evaluation.
+
+
+% ===========================================================================
+\section{Faithfulness}
+\label{app:faithfulness}
+% ===========================================================================
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+& \multicolumn{2}{c}{Sigmoid scale} & \multicolumn{2}{c}{Probabilities} \\
+\cmidrule(lr){2-3} \cmidrule(l){4-5}
+Model & Com $\uparrow$ & Suf $\downarrow$ & Com $\uparrow$ & Suf $\downarrow$ \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Published \citep{storek-etal-2023-unsupervised}}} \\
+Fixed gen. & .02 & $-$.02 & -- & -- \\
+Fixed gen.\ + NI & .03 & $-$.01 & -- & -- \\
+Tuned gen. & .03 & $-$.03 & -- & -- \\
+Tuned gen.\ + NI & .04 & $-$.04 & -- & -- \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Reproduced, trained in \TAIL}} \\
+A2R & .022 & $-$.062 & .091 & $-$.270 \\
+A2R + NI & .033 & $-$.056 & .140 & $-$.247 \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Ours}} \\
+FG + PS & .034 & $-$.007 & .157 & $-$.037 \\
+\ + NI & .033 & $-$.012 & .151 & $-$.056 \\
+\ + EN & .032 & $-$.008 & .143 & $-$.040 \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Independent classifier}} \\
+& \multicolumn{2}{c}{Probabilities} & \multicolumn{2}{c}{Normalized} \\
+\cmidrule(lr){2-3} \cmidrule(l){4-5}
+& Com $\uparrow$ & Suf $\downarrow$ & Com $\uparrow$ & Suf $\uparrow$ \\
+\midrule
+A2R + NI, reproduced & .335 & .029 & .56 & .90 \\
+FG + PS & .175 & .045 & .35 & .88 \\
+\bottomrule
+\end{tabular}
+\caption{Faithfulness in \TAIL{} (Fixed gen., Tuned gen.: as in Table~\ref{tab:main}). Top: comprehensiveness and sufficiency of each model's own rationale-based predictor (sigmoid scale: as computed by the released code; FG+PS and reproduced: mean over three seeds; +NI, +EN: seeds 1 and 2). Bottom (seed 3): the same scores from an independent classifier trained on full reviews, raw and normalized by its score on an empty input \citep{carton-etal-2020-evaluating}. Arrows: direction of better scores; raw sufficiency is a drop in probability (lower is better), normalized sufficiency the share of the probability gain over the empty input that the rationale retains (higher is better). Each model is scored by a classifier trained in its own session with the same settings and seed (94.0\% and 93.7\% test accuracy).}
+\label{tab:faithfulness}
+\end{table}
+
+With the rationale-based predictor (Table~\ref{tab:faithfulness}, top), the comprehensiveness of FG+PS lies in the published range (.034 vs.\ .02--.04 on the sigmoid scale), and its sufficiency is closer to zero ($-$.007 vs.\ $-$.01 to $-$.04). Negative sufficiency, i.e.\ more confidence on the rationale than on the full review, is expected from a predictor trained only on rationales and makes these scores hard to compare across models. The independent classifier (bottom) is not trained on rationales. Keeping only the rationale of FG+PS lowers the classifier's probability for the class it predicts by .045 on average, and the rationale alone retains 88\% of the gain in this probability over an empty input (on the 97\% of the reviews where there is a gain). Removing the rationale lowers the probability by .175, or 35\% of that gain. Over selection rates from 1\% to 50\%, the AOPC is .135 for comprehensiveness and .089 for sufficiency. Our reproduction of the fine-tuned generator with NI in its best seed (seed 3), scored by a second classifier trained with the same settings and seed (93.7\% accuracy), is twice as comprehensive (.335; AOPC .228) and slightly more sufficient (.029; normalized .90). Only its AOPC sufficiency is worse (.117), because its smallest selections are less sufficient. In this seed, the fine-tuned generator selects what a fine-tuned classifier relies on, including the stopwords and punctuation (63\% of its single-token selections) that make its rationales less plausible.
+
+% ===========================================================================
+\section{MultiRC and FEVER}
+\label{app:sentence}
+% ===========================================================================
+
+\paragraph{Data.} We use the ERASER versions of MultiRC and FEVER \citep{deyoung-etal-2020-eraser} with the splits of \citet{storek-etal-2023-unsupervised}: 24,029, 3,214 and 4,848 examples for training, validation and test on MultiRC, and 97,957, 6,122 and 6,111 on FEVER. Each example pairs a query with a document whose annotated sentences form the human rationale. The positive class (a correct answer, a supported claim) holds 42.8\% of the MultiRC and 49.6\% of the FEVER test examples. The test examples are built on 83 MultiRC passages, with 953 questions and several candidate answers to each, and on 614 FEVER documents.
+
+\paragraph{Input and selection.} The input consists of \texttt{[CLS]}, the query, \texttt{[SEP]}, the document and \texttt{[SEP]}, truncated on the right to 512 wordpieces, which shortens about 8\% (MultiRC) and 17\% (FEVER) of the test inputs. A sentence's score is the mean attention of its wordpieces inside the window, and the rationale consists of the $\max(1, \operatorname{round}(0.2\,n))$ highest-scoring of the $n$ sentences with a wordpiece inside the window: on average 2.84 (MultiRC) and 1.91 (FEVER) sentences per test document, against 2.33 and 1.38 annotated ones. The rationale-based predictor reads the query and the selected sentences in document order. Unless stated otherwise, precision, recall and F1 are micro-averaged over sentences; annotated sentences outside the window count as missed. The released code computes the number of selected sentences from all sentences of a document, including those outside the window.
+
+\paragraph{Micro and macro averages.} The released code prints both averages, and \citet{storek-etal-2023-unsupervised} do not say which one they report. Micro F1 is the harmonic mean of $P$ and $R$ (App.~\ref{app:window}). None of the four published MultiRC and FEVER rows satisfies this: $P = 39.0$ and $R = 47.2$, for example, would give 42.7, not 39.5. We therefore read these rows as macro averages, i.e.\ means over documents. Their $R/P$ (1.18--1.19 and 1.21) differs from our micro ratio, which is the same for every model (1.221 on MultiRC and 1.384 on FEVER), but this does not indicate a different evaluation: the macro ratio of the nine runs of A2R, A2R+NI and A2R+NI\textsubscript{released} is 1.18--1.21 and 1.23--1.24. We compare with the published numbers in macro F1 and report micro F1 elsewhere, as on USR.
+
+\paragraph{First sentences and late evidence.} \emph{First 20\%} selects the first sentences of a document, as many as the trained models select. \emph{Late} is the micro F1 on the documents with late evidence, i.e.\ without an annotated sentence among these first sentences: 2,855 MultiRC and 2,429 FEVER documents. First 20\% scores 0 there by construction.
+
+\paragraph{FG-X.} FG-X keeps the generator's encoder frozen but encodes every candidate sentence together with the query, as \texttt{[CLS]} query \texttt{[SEP]} sentence \texttt{[SEP]}, truncated to 128 wordpieces. The scorer reads the \texttt{[CLS]} state of each pair, a softmax over the candidate sentences of the document gives the attention, and the attention-based predictor classifies from the attention-weighted \texttt{[CLS]} states. Only these two linear layers are trained (2,307 parameters, as in FG). Every wordpiece of a sentence receives the sentence's attention, so the candidates, the selection, the rationale-based predictor and the losses are those of the other models.
+
+\paragraph{Relevance encoder (FG-R, TG-R).} FG-R is FG-X with another encoder: the public cross-encoder \texttt{ms-marco-MiniLM-L6-v2} (revision \texttt{233902d}), published with the Sentence-Transformers library \citep{reimers-gurevych-2019-sentence}. It is a MiniLM \citep{wang-etal-2020-minilm} with six layers and 384-dimensional states, trained as a passage re-ranker \citep{nogueira-cho-2019-passage} on search queries and passages of MS~MARCO \citep{bajaj-etal-2016-msmarco}. It thus learned from relevance labels, which the other models lack, but not from labels or rationales of MultiRC and FEVER. It reads the query--sentence pairs of FG-X. FG-R keeps it frozen and trains the scorer and the classifier from random weights ($385 + 770 = 1{,}155$ parameters); TG-R also trains the encoder, at the learning rate of the other fine-tuned encoders ($2 \cdot 10^{-5}$). In both, the two linear layers learn at $10^{-3}$, a rate we set in a pilot on 2,000 validation documents. The rationale-based predictor is a BERT, as in all models. \emph{Relevance} is the cross-encoder itself: it ranks the sentences by the score it was trained to give, without training on our tasks. On MultiRC, we trained a rationale-based predictor on its selections; on FEVER, we gave them to the predictor of FG-R. We fixed the settings and the criterion for \emph{freezing matters} before the runs: a lower test F1 of TG-R than of FG-R in all three seeds, each with a 95\% interval that excludes zero, separately for each dataset.
+
+\paragraph{Document attention.} As in the released code, the generator's attention also covers the query, \texttt{[SEP]} and padding, so the attention-based predictor can classify by attending to the query alone. In the models with the subscript D, the softmax covers only the wordpieces of the document.
+
+\paragraph{Query-only model and PoE.} The query-only model is a BERT classifier that reads only the query (at most 128 wordpieces). It is trained with cross-entropy for at most three epochs (batch size 32, learning rate $2 \cdot 10^{-5}$, patience 1, seed 1). To obtain predictions for the training set, we train two such classifiers, each on one half of the training examples (examples with the same query stay together), and let each predict the other half; on the validation and test sets, we average the two. Let $q$ be the resulting class probabilities. PoE replaces $\CE(\hat{y}^a, y)$ in Eq.~\ref{eq:la} by $\CE(\hat{y}^a + \log q, y)$. As the code applies the cross-entropy to probabilities as if they were logits (App.~\ref{app:defects}), this is the cross-entropy of the normalized product of $q$ and $\operatorname{softmax}(\hat{y}^a)$, and the generator can change the odds given by $q$ by at most a factor of $e$. The closeness term, $\mathcal{L}_r$ and the models at test time are unchanged. Unlike \citet{karimi-mahabadi-etal-2020-end}, who also apply PoE to fact verification, we do not aim at a more robust classifier but at a generator that is rewarded for finding evidence.
+
+\paragraph{Untrained rankings.} BM25 ($k_1 = 1.2$, $b = 0.75$) scores the same candidate sentences against the query after lowercasing and removing stopwords (the list of App.~\ref{app:definitions}) and punctuation, with document frequencies from the sentences of the test split, and selects as many sentences as the trained models. The \emph{next-sentence head} ranks the query--sentence pairs of FG-X by the logit difference of BERT's pretrained next-sentence classifier. Neither uses labels or has a predictor. To judge how much FG-X varies by chance, we also rank the sentences with 1,000 random linear scorers of the \texttt{[CLS]} states that FG-X reads.
+
+\paragraph{Noise.} NI replaces words of the selected sentences as on USR (\S\ref{sec:background}), with $p = 0.3$ (MultiRC) and $p = 0.05$ (FEVER), the levels that \citet{storek-etal-2023-unsupervised} found best, and replacement weights from the word statistics of each training set. As in the released code, the weights are normalized within each sentence rather than each document. They therefore average 1 over every sentence, and every selection of whole sentences has an exposure of 1 by construction (measured: 0.994--1.004), so the exposure test of \S\ref{sec:credit} is uninformative on these datasets.
+
+\paragraph{Training.} The settings are those of Table~\ref{tab:hyper}; unlike \citet{storek-etal-2023-unsupervised}, who train MultiRC for five epochs without early stopping, we use patience 2 on both tasks. On MultiRC, all runs stopped early after three or four epochs and kept epoch 1 or 2. On FEVER, all 21 runs with a fine-tuned BERT generator reached our limit on the training time (9.5 hours for A2R with and without NI and for seed 1 of the document-attention runs without PoE, 11 hours for the others; we paused and resumed some runs to fit Kaggle's 12-hour sessions). They stopped after 2.2 to 3.1 epochs and kept epoch 1 (two runs), 2 (18) or 3 (one); 16 were still improving. The runs of FG, FG\textsubscript{D} and FG\textsubscript{D}+PoE stopped early after three epochs and kept epoch 1. FG-X trained for five epochs and kept epoch 5, 5 and 3; FG-X+PoE stopped after 4, 3 and 5 epochs and kept epoch 2, 1 and 3. FG-R trained for 4, 5 and 5 epochs and kept epoch 2, 5 and 3; TG-R trained for 4, 5 and 3 epochs and kept epoch 2, 3 and 1; neither reached the time limit. An epoch took 0.9--1.2 hours with a fine-tuned BERT generator and 0.4--0.6 hours with a frozen one on MultiRC, and 3.6--4.3 and 1.6--2.3 hours on FEVER (for runs stopped by the time limit: the time until the stop divided by the epochs trained, including the partial one); with the relevance encoder, it took 0.3--0.5 hours on MultiRC and 1.2--1.8 hours on FEVER. The 87 runs, the query-only models and the evaluations on random and untrained selections took about 485 GPU hours, estimated for the paused runs. Same-seed reruns of this code gave identical results on a CPU with a small BERT; we did not repeat a full run on a GPU.
+
+\paragraph{Defects in the released sentence-level code.} Besides the missing file of App.~\ref{app:defects} (item 2), we fixed four defects; each fix can be switched off.
+\begin{enumerate}
+  \setlength\itemsep{1pt}
+  \item \textbf{Sentence scores.} The selector subtracted a wordpiece position from word indices, so that on average 19.4\% (MultiRC) and 8.4\% (FEVER) of the evidence wordpieces of a test document counted toward the wrong sentence, in training and evaluation.
+  \item \textbf{Alignment.} As on USR, but by more positions: during training with noise, the rationale-based predictor received, for each selected word, the word $q + 1$ positions earlier, where $q$ is the number of wordpieces by which the query exceeds its number of words; this is often a word of another sentence. We call NI with this defect NI as released.
+  \item \textbf{Truncated sentences.} Sentences beyond the 512-wordpiece window received the score NaN, which top-$k$ ranks first, so they were selected although the generator never saw them.
+  \item \textbf{Comprehensiveness.} The input without the rationale contained the query twice and could exceed 512 wordpieces, which ended the evaluation with an error.
+\end{enumerate}
+
+\paragraph{Results.} Table~\ref{tab:sentence-full} extends Table~\ref{tab:sentence}; Tables~\ref{tab:sentence-paired}, \ref{tab:sentence-paired-new} and~\ref{tab:sentence-paired-rel} give paired comparisons, with intervals from resampling whole documents (App.~\ref{app:definitions}).
+
+\emph{Position.} Table~\ref{tab:hits} uses the 5,010 FEVER documents with exactly one annotated sentence, if it lies inside the window. A2R, with or without NI, selects this sentence in 88--97\% of the documents that open with it, but less often than random sentences if it comes third or later. Accuracy shows the same pattern: the models with a fine-tuned BERT generator are 6.2 to 8.7 points more accurate than the query-only model where an annotated sentence is among the first 20\%, but no more accurate on late evidence ($-0.3$ to $+0.9$ points; means over seeds).
+
+\emph{Document attention} raises the F1 of the fine-tuned generators on MultiRC in every seed, by 2.0 to 5.2 points on average, slightly above First 20\% (25.8--26.3 vs.\ 24.9), and lowers it on FEVER in every seed, by 6.3 to 9.0 points on average, where it moves selections away from the opening sentence (Table~\ref{tab:hits}).
+
+\emph{Frozen generators.} FG is no better than random sentences on MultiRC. On FEVER, its attention-based predictor learns little more than the majority class of the training set (72\% of the training claims are supported, but only 49\% of the validation claims); presumably the closeness term, with its effective weight of 1.6 (App.~\ref{app:defects}), pulls the rationale-based predictor toward it, which is less accurate than with a fine-tuned generator also on random sentences (68.7\% vs.\ 80.0--81.0\%). Against random sentences drawn with the same seed, the selections of FG-X are more plausible on MultiRC in every seed (by 4.4, 27.4 and 26.1 F1 points) and less plausible on FEVER in seeds 1 and 2 (by 3.8 and 8.2; seed 3: $+1.1$).
+
+\emph{PoE.} On FEVER, PoE raises the F1 of FG-X by 16.5, 9.7 and 7.1 points in seeds 1 to 3, and by 22.1, 17.2 and 10.0 on late evidence. There, FG-X+PoE is 10.8 points below BM25 in seed 2 and not significantly different from it in seeds 1 and 3. It selects a single annotated sentence in 59\% of the documents if it comes third or later, but in only 19\% if it opens the document, less often than random sentences. On MultiRC, PoE changes the F1 of FG-X by $+20.9$, $-20.9$ and $-2.6$ points: with and without it, two of three seeds find the evidence. It has no consistent effect on A2R\textsubscript{D} and makes FG\textsubscript{D} less plausible in every seed, although more accurate on FEVER.
+
+\emph{Untrained rankings.} BM25 is more plausible than every BERT generator in every seed, by 6.5 points (FG-X, MultiRC, seed 2) to 39.3 points (FG-X, FEVER, seed 2). The next-sentence head is more plausible than every FG-X run, by 3.9 to 26.9 points without and 0.7 to 24.8 points with PoE; on late FEVER evidence, FG-X+PoE is level with it on average (37.5 vs.\ 36.8). Training FG-X on the label thus does not consistently find more evidence than this head finds without it. The 1,000 random scorers reach a mean F1 of 19.4 (standard deviation 11.7) on MultiRC and 20.3 (7.0) on FEVER. The spread between the seeds of FG-X lies within this range; on late FEVER evidence, at most 6\% of the random scorers are as plausible as FG-X+PoE in any seed.
+
+\emph{Relevance encoder.} The untrained relevance model is 3.7 (MultiRC) and 3.4 points (FEVER) more plausible than BM25 (Table~\ref{tab:sentence-paired-rel}) and more plausible than every run with a BERT generator. On MultiRC, training on the label improves on this ranking in no run: FG-R, whose scorer starts from random weights, comes within 1.0 to 1.7 points of it, whereas TG-R falls 8.9 to 11.8 points below it and is less plausible than BM25 in every seed. On FEVER, both improve on it, FG-R by 4.5 to 5.1 and TG-R by 5.5 to 6.4 points, and more on late evidence: they more often select an annotated sentence that does not open the document (Table~\ref{tab:hits}). Both are more accurate than A2R in every seed, by 3.4 and 3.7 points on average on MultiRC and by 2.1 and 4.8 on FEVER, and more accurate than the query-only model on late FEVER evidence as well (by 4.0 and 7.1 points). On MultiRC, the predictor trained on the untrained ranking is the most accurate on average (70.8\%). The gain of FG-R over FG-X comes from the encoder rather than the higher learning rate: in a pilot on cached BERT states of 3,000 training documents, the two linear layers of FG-X, trained at $10^{-3}$ without the closeness term, reach a test F1 of 5.9, 45.2 and 47.3 on MultiRC and of 14.3, 13.9 and 10.2 on FEVER.
+
+\emph{Why fine-tuning lowers F1 on MultiRC.} TG-R fits the label better than FG-R: at the kept epochs, the validation loss of its generator is .616 to .621, that of FG-R .689 to .692, close to the .693 of an uninformative prediction. Yet TG-R misses every annotated sentence in 19.4\% of the test examples, FG-R in 9.5\% and the untrained ranking in 8.9\%. All answers to a question share the annotated sentences but have their own labels, so fitting the label depends on the words of the answer, while the annotation does not. Table~\ref{tab:answer} groups the examples by the sentence that matches these words best. If it is an annotated one, TG-R is 2.5 points less plausible than the untrained ranking; if it is another one, 20.2 points. In a separate short run (500 updates with batch size 8, 500 validation examples), fine-tuning moved the selections toward the answer, raising the share of its content words that they cover from 48\% to 56\%, and away from the question (from 64\% to 59\%); with the frozen encoder, both shares stayed the same. This suggests that the label pulls the selections toward sentences that repeat the answer. We did not test this in a controlled experiment, and the answer is not only a distraction: without it, the untrained ranking is less plausible (51.9 vs.\ 55.0).
+
+\emph{Selections and accuracy.} With a BERT generator, comprehensiveness and sufficiency are close to zero on MultiRC, and the predictors barely use the selected sentences: on random sentences, the 36 runs lose at most 3.5 accuracy points (FEVER: 7.2). With the relevance encoder, the predictors use them more, losing 2.6 to 7.8 points on MultiRC and 4.0 to 9.0 on FEVER. No predictor shows the encoding seen on USR: each remains at least 63\% accurate on random sentences.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+& \multicolumn{3}{c}{Annotated sentence is the} \\
+\cmidrule(l){2-4}
+Model & first & second & third or later \\
+\midrule
+A2R & 94 & 34 & 10 \\
+\ + NI & 97 & 41 & 7 \\
+\ + NI\textsubscript{released} & 88 & 37 & 12 \\
+FG & 56 & 41 & 18 \\
+A2R\textsubscript{D} & 69 & 33 & 16 \\
+\ + NI & 64 & 36 & 16 \\
+\ + NI\textsubscript{released} & 65 & 36 & 15 \\
+\ + PoE & 70 & 27 & 19 \\
+FG\textsubscript{D} & 37 & 33 & 20 \\
+\ + PoE & 32 & 28 & 18 \\
+FG-X & 6 & 42 & 27 \\
+\ + PoE & 19 & 55 & 59 \\
+FG-R & 96 & 79 & 89 \\
+TG-R & 96 & 86 & 89 \\
+\midrule
+First 20\% & 100 & 46 & 4 \\
+BM25 & 93 & 54 & 71 \\
+Relevance & 98 & 55 & 74 \\
+Next-sentence head & 42 & 46 & 59 \\
+Random sentences & 29 & 25 & 21 \\
+\bottomrule
+\end{tabular}
+\caption{How often (\% of documents) a selection contains the annotated sentence of the 5,010 FEVER test documents that have exactly one inside the window, by its position in the document (2,440, 736 and 1,834 documents; mean over three seeds).}
+\label{tab:hits}
+\end{table}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+& & & \multicolumn{3}{c}{F1} & \multicolumn{2}{c}{TG-R $-$ Relevance} \\
+\cmidrule(lr){4-6} \cmidrule(l){7-8}
+Sentence that matches the answer best & Examples & Correct (\%) & Relevance & FG-R & TG-R & $\Delta$ & 95\% CI \\
+\midrule
+An annotated one & 1{,}573 & 71 & 64.6 & 64.0 & 62.1 & $-$2.5 & $-$4.8, $-$0.1 \\
+An annotated and another one equally & 603 & 56 & 57.5 & 55.8 & 45.1 & $-$12.4 & $-$15.2, $-$9.4 \\
+None & 1{,}323 & 21 & 53.9 & 52.1 & 45.6 & $-$8.3 & $-$10.5, $-$6.1 \\
+Another one & 1{,}349 & 25 & 43.7 & 41.9 & 23.5 & $-$20.2 & $-$22.6, $-$17.7 \\
+\bottomrule
+\end{tabular}
+\caption{MultiRC test examples by the sentence that contains the largest share of the answer's words (content words of the candidate answer that do not occur in the question). Correct: examples whose candidate answer is correct. F1: sentence-level F1 of the untrained relevance model, FG-R and TG-R (mean over three seeds). None: no sentence contains such a word. We formed the groups after the runs.}
+\label{tab:answer}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lcccccccccccc@{}}
+\toprule
+& & & & & & & \multicolumn{2}{c}{Sigmoid scale} & \multicolumn{2}{c}{Probabilities} & \multicolumn{2}{c}{Random sent.} \\
+\cmidrule(lr){8-9} \cmidrule(lr){10-11} \cmidrule(l){12-13}
+Model & Acc & P & R & F1 & Macro & Late & Com $\uparrow$ & Suf $\downarrow$ & Com $\uparrow$ & Suf $\downarrow$ & Acc & One cl. \\
+\midrule
+\multicolumn{13}{@{}l}{\emph{MultiRC}} \\
+Tuned gen.\textsuperscript{$\ast$} & 66.1 & 18.5 & 21.9 & -- & 19.3 & -- & $-$.01 & $-$.02 & -- & -- & -- & -- \\
+Tuned gen.\ + NI\textsuperscript{$\ast$} & 66.4 & 22.6 & 26.9 & -- & 23.8 & -- & $-$.01 & $-$.02 & -- & -- & -- & -- \\
+A2R & 65.9\textsubscript{0.4} & 21.8 & 26.6 & 23.9 & 24.0 & 12.0 & .000 & .000 & .000 & .001 & 66.0 & 77 \\
+\ + NI & 66.1\textsubscript{0.3} & 20.0 & 24.5 & 22.0 & 22.1 & 11.8 & .001 & .001 & .003 & .004 & 65.8 & 71 \\
+\ + NI\textsubscript{released} & 66.2\textsubscript{0.4} & 18.7 & 22.9 & 20.6 & 20.6 & 13.5 & .000 & .001 & .002 & .006 & 65.7 & 76 \\
+FG & 65.3\textsubscript{1.3} & 15.5 & 18.9 & 17.1 & 17.0 & 14.9 & .000 & .000 & $-$.002 & $-$.002 & 65.1 & 81 \\
+\addlinespace
+A2R\textsubscript{D} & 66.0\textsubscript{0.9} & 23.6 & 28.8 & 26.0 & 25.9 & 6.3 & .000 & .000 & .000 & $-$.002 & 66.0 & 79 \\
+\ + NI & 66.2\textsubscript{1.3} & 23.9 & 29.2 & 26.3 & 26.4 & 10.6 & .001 & .000 & .005 & .000 & 65.7 & 75 \\
+\ + NI\textsubscript{released} & 65.6\textsubscript{0.4} & 23.4 & 28.6 & 25.8 & 25.8 & 8.0 & .000 & .000 & .000 & .000 & 65.6 & 73 \\
+\ + PoE & 66.7\textsubscript{0.1} & 24.8 & 30.2 & 27.2 & 27.5 & 18.9 & .000 & $-$.001 & .002 & $-$.007 & 65.9 & 63 \\
+FG\textsubscript{D} & 65.3\textsubscript{1.0} & 15.9 & 19.4 & 17.4 & 17.4 & 14.4 & $-$.001 & $-$.001 & $-$.003 & $-$.007 & 65.3 & 79 \\
+\ + PoE & 64.6\textsubscript{1.2} & 15.3 & 18.7 & 16.8 & 16.7 & 14.5 & $-$.001 & $-$.001 & $-$.003 & $-$.005 & 64.5 & 72 \\
+\addlinespace
+FG-X & 66.7\textsubscript{1.3} & 33.4 & 40.8 & 36.8 & 37.0 & 36.7 & .001 & $-$.001 & .005 & $-$.006 & 64.5 & 84 \\
+\ + PoE & 66.5\textsubscript{0.7} & 32.6 & 39.9 & 35.9 & 36.1 & 35.7 & .000 & $-$.002 & $-$.002 & $-$.007 & 65.5 & 70 \\
+\addlinespace
+FG-R & 69.3\textsubscript{1.1} & 48.8 & 59.5 & 53.6 & 54.2 & 53.7 & .003 & $-$.002 & .009 & $-$.008 & 64.8 & 80 \\
+TG-R & 69.6\textsubscript{0.7} & 40.7 & 49.7 & 44.8 & 45.2 & 45.2 & .011 & $-$.001 & .041 & $-$.001 & 65.0 & 81 \\
+\addlinespace
+First 20\% & -- & 22.7 & 27.7 & 24.9 & 25.0 & 0.0 & -- & -- & -- & -- & -- & -- \\
+BM25 & -- & 46.7 & 57.0 & 51.3 & 52.2 & 50.7 & -- & -- & -- & -- & -- & -- \\
+Next-sentence head & -- & 44.3 & 54.1 & 48.7 & 49.4 & 48.8 & -- & -- & -- & -- & -- & -- \\
+Relevance & 70.8\textsubscript{0.8} & 50.0 & 61.1 & 55.0 & 55.7 & 55.0 & .004 & $-$.004 & .016 & $-$.019 & 63.9 & 83 \\
+Random sentences & -- & 15.9 & 19.4 & 17.5 & 17.5 & 17.5 & -- & -- & -- & -- & -- & -- \\
+\midrule
+\multicolumn{13}{@{}l}{\emph{FEVER}} \\
+Tuned gen.\textsuperscript{$\ast$} & 82.1 & 36.3 & 44.0 & -- & 36.7 & -- & .02 & $-$.01 & -- & -- & -- & -- \\
+Tuned gen.\ + NI\textsuperscript{$\ast$} & 78.2 & 39.0 & 47.2 & -- & 39.5 & -- & .02 & .00 & -- & -- & -- & -- \\
+A2R & 84.8\textsubscript{1.3} & 32.4 & 44.9 & 37.6 & 41.9 & 4.2 & .012 & .002 & .055 & .010 & 80.0 & 62 \\
+\ + NI & 84.2\textsubscript{0.6} & 33.6 & 46.5 & 39.0 & 43.3 & 2.9 & .010 & .003 & .043 & .012 & 80.5 & 63 \\
+\ + NI\textsubscript{released} & 84.1\textsubscript{1.5} & 31.4 & 43.5 & 36.5 & 40.6 & 6.2 & .008 & .003 & .037 & .016 & 81.0 & 62 \\
+FG & 69.8\textsubscript{4.1} & 24.4 & 33.8 & 28.4 & 31.1 & 13.4 & .003 & .002 & .012 & .007 & 68.7 & 80 \\
+\addlinespace
+A2R\textsubscript{D} & 84.3\textsubscript{0.8} & 26.8 & 37.1 & 31.1 & 34.5 & 10.5 & .008 & .003 & .035 & .014 & 81.3 & 61 \\
+\ + NI & 83.6\textsubscript{2.2} & 25.8 & 35.7 & 29.9 & 33.1 & 10.6 & .009 & .004 & .039 & .017 & 80.5 & 64 \\
+\ + NI\textsubscript{released} & 83.3\textsubscript{1.7} & 26.0 & 36.0 & 30.2 & 33.5 & 10.4 & .007 & .003 & .032 & .013 & 80.6 & 64 \\
+\ + PoE & 85.2\textsubscript{1.3} & 27.0 & 37.4 & 31.4 & 34.8 & 12.3 & .012 & .004 & .053 & .016 & 80.4 & 64 \\
+FG\textsubscript{D} & 69.8\textsubscript{0.8} & 19.6 & 27.1 & 22.8 & 24.6 & 14.2 & .002 & .003 & .008 & .011 & 69.4 & 79 \\
+\ + PoE & 75.7\textsubscript{1.3} & 17.3 & 24.0 & 20.1 & 21.7 & 12.8 & .002 & .003 & .007 & .015 & 75.8 & 72 \\
+\addlinespace
+FG-X & 79.2\textsubscript{0.7} & 13.9 & 19.3 & 16.2 & 16.3 & 21.1 & .001 & .006 & .006 & .024 & 79.9 & 65 \\
+\ + PoE & 78.0\textsubscript{2.4} & 23.5 & 32.5 & 27.3 & 29.6 & 37.5 & .003 & .005 & .012 & .021 & 77.9 & 69 \\
+\addlinespace
+FG-R & 86.9\textsubscript{1.0} & 51.2 & 70.9 & 59.4 & 66.7 & 54.9 & .014 & .000 & .066 & .001 & 81.8 & 53 \\
+TG-R & 89.6\textsubscript{0.4} & 52.0 & 72.0 & 60.4 & 67.6 & 56.5 & .022 & $-$.002 & .097 & $-$.008 & 81.1 & 54 \\
+\addlinespace
+First 20\% & -- & 34.0 & 47.1 & 39.5 & 44.1 & 0.0 & -- & -- & -- & -- & -- & -- \\
+BM25 & -- & 44.0 & 61.0 & 51.1 & 57.5 & 41.4 & -- & -- & -- & -- & -- & -- \\
+Next-sentence head & -- & 28.3 & 39.1 & 32.8 & 37.1 & 36.8 & -- & -- & -- & -- & -- & -- \\
+Relevance & -- & 47.0 & 65.1 & 54.6 & 60.8 & 43.2 & -- & -- & -- & -- & -- & -- \\
+Random sentences & -- & 17.1 & 23.7 & 19.8 & 21.6 & 15.3 & -- & -- & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{MultiRC and FEVER: full results (mean over seeds 1--3, subscripts: standard deviation; sentence-level micro precision, recall and F1). Macro: macro F1. Late: micro F1 on late evidence. Subscript D: document attention. Relevance: the untrained relevance model; its accuracy on MultiRC is that of a predictor trained on its selections. Com, Suf: comprehensiveness and sufficiency of each model's own rationale-based predictor, on the sigmoid scale of the released code and on probabilities (App.~\ref{app:defects}). Random sent.: accuracy of the model's predictor on randomly chosen sentences, as many as the generator selects, and the share (\%) of documents it assigns to its more frequent class; the last row of each block gives the plausibility of these selections. \textsuperscript{$\ast$}Published \citep{storek-etal-2023-unsupervised}, five seeds; we read precision, recall and F1 of these rows as macro averages (see text).}
+\label{tab:sentence-full}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+& \multicolumn{2}{c}{Seed 1} & \multicolumn{2}{c}{Seed 2} & \multicolumn{2}{c}{Seed 3} & Mean \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(l){8-8}
+Difference & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{MultiRC, sentence F1}} \\
+A2R+NI $-$ A2R & 0.90 & $-$0.58, 2.40 & $-$3.69 & $-$5.31, $-$2.07 & $-$2.91 & $-$4.45, $-$1.44 & $-$1.90 \\
+FG $-$ A2R & $-$7.21 & $-$9.28, $-$5.25 & $-$7.68 & $-$10.26, $-$5.35 & $-$5.72 & $-$7.85, $-$3.62 & $-$6.87 \\
+FG $-$ A2R+NI & $-$8.12 & $-$10.49, $-$5.75 & $-$3.99 & $-$6.00, $-$2.16 & $-$2.81 & $-$4.37, $-$1.30 & $-$4.97 \\
+A2R+NI\textsubscript{rel} $-$ A2R+NI & $-$4.80 & $-$6.83, $-$2.79 & 0.75 & $-$0.96, 2.40 & $-$0.26 & $-$1.74, 1.16 & $-$1.43 \\
+FG-X $-$ A2R & $-$1.63 & $-$4.82, 1.64 & 20.47 & 17.12, 23.62 & 19.65 & 16.85, 22.37 & 12.83 \\
+FG-X $-$ FG & 5.59 & 2.67, 8.62 & 28.15 & 25.41, 30.88 & 25.37 & 22.39, 28.26 & 19.70 \\
+BM25 $-$ A2R & 27.88 & 25.43, 30.29 & 27.00 & 24.27, 29.70 & 27.34 & 24.89, 29.81 & 27.41 \\
+BM25 $-$ FG-X & 29.51 & 26.20, 32.61 & 6.54 & 4.44, 8.65 & 7.69 & 5.68, 9.76 & 14.58 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{MultiRC, accuracy}} \\
+A2R+NI $-$ A2R & $-$0.52 & $-$1.30, 0.27 & 0.35 & $-$0.65, 1.38 & 0.78 & $-$0.52, 2.14 & 0.21 \\
+FG $-$ A2R & 0.10 & $-$0.84, 1.05 & $-$0.04 & $-$0.84, 0.78 & $-$1.77 & $-$2.92, $-$0.70 & $-$0.57 \\
+FG $-$ A2R+NI & 0.62 & $-$0.50, 1.73 & $-$0.39 & $-$1.39, 0.56 & $-$2.56 & $-$4.52, $-$0.72 & $-$0.78 \\
+A2R+NI\textsubscript{rel} $-$ A2R+NI & 0.19 & $-$0.75, 1.10 & 0.60 & $-$0.41, 1.66 & $-$0.43 & $-$1.85, 0.91 & 0.12 \\
+FG-X $-$ A2R & $-$0.02 & $-$1.02, 1.00 & 2.37 & 1.45, 3.30 & $-$0.12 & $-$1.04, 0.77 & 0.74 \\
+FG-X $-$ FG & $-$0.12 & $-$1.31, 1.05 & 2.41 & 1.29, 3.61 & 1.65 & 0.70, 2.63 & 1.31 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{FEVER, sentence F1}} \\
+A2R+NI $-$ A2R & 0.10 & $-$0.84, 0.98 & 1.00 & 0.20, 1.85 & 2.90 & 1.87, 3.93 & 1.33 \\
+FG $-$ A2R & $-$12.96 & $-$15.52, $-$10.47 & $-$6.47 & $-$8.60, $-$4.36 & $-$8.37 & $-$10.79, $-$5.92 & $-$9.27 \\
+FG $-$ A2R+NI & $-$13.06 & $-$15.60, $-$10.61 & $-$7.46 & $-$9.66, $-$5.33 & $-$11.27 & $-$13.73, $-$8.81 & $-$10.60 \\
+A2R+NI\textsubscript{rel} $-$ A2R+NI & $-$7.65 & $-$9.39, $-$5.95 & 0.23 & $-$0.35, 0.80 & 0.02 & $-$0.97, 1.00 & $-$2.47 \\
+FG-X $-$ A2R & $-$23.49 & $-$26.44, $-$20.67 & $-$26.33 & $-$28.93, $-$23.76 & $-$14.54 & $-$17.34, $-$11.79 & $-$21.45 \\
+FG-X $-$ FG & $-$10.52 & $-$13.11, $-$8.00 & $-$19.86 & $-$22.33, $-$17.41 & $-$6.17 & $-$8.73, $-$3.61 & $-$12.18 \\
+BM25 $-$ A2R & 12.02 & 10.24, 13.80 & 12.92 & 11.12, 14.74 & 15.59 & 13.84, 17.35 & 13.51 \\
+BM25 $-$ FG-X & 35.51 & 33.10, 37.90 & 39.25 & 37.01, 41.45 & 30.12 & 27.68, 32.60 & 34.96 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{FEVER, accuracy}} \\
+A2R+NI $-$ A2R & $-$1.85 & $-$2.59, $-$1.13 & $-$0.77 & $-$1.44, $-$0.11 & 0.74 & 0.08, 1.40 & $-$0.63 \\
+FG $-$ A2R & $-$20.05 & $-$21.33, $-$18.77 & $-$12.03 & $-$13.15, $-$10.93 & $-$12.76 & $-$13.83, $-$11.71 & $-$14.95 \\
+FG $-$ A2R+NI & $-$18.20 & $-$19.36, $-$17.02 & $-$11.26 & $-$12.43, $-$10.12 & $-$13.50 & $-$14.54, $-$12.48 & $-$14.32 \\
+A2R+NI\textsubscript{rel} $-$ A2R+NI & $-$0.93 & $-$1.69, $-$0.18 & 0.88 & 0.26, 1.53 & $-$0.15 & $-$0.75, 0.46 & $-$0.07 \\
+FG-X $-$ A2R & $-$5.84 & $-$6.91, $-$4.82 & $-$6.04 & $-$6.99, $-$5.07 & $-$4.97 & $-$5.93, $-$4.05 & $-$5.62 \\
+FG-X $-$ FG & 14.20 & 13.12, 15.31 & 5.99 & 4.93, 7.11 & 7.79 & 6.85, 8.75 & 9.33 \\
+\bottomrule
+\end{tabular}
+\caption{Paired differences on MultiRC and FEVER between models trained with the same seed (percentage points; 95\% confidence intervals from a paired bootstrap over the 83 and 614 source documents of the test examples, with 10,000 resamples; Mean: over the three seeds). A2R+NI\textsubscript{rel}: NI as released, with the alignment defect. BM25 is evaluated once and compared with the model of each seed.}
+\label{tab:sentence-paired}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+& \multicolumn{2}{c}{Seed 1} & \multicolumn{2}{c}{Seed 2} & \multicolumn{2}{c}{Seed 3} & Mean \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(l){8-8}
+Difference & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{MultiRC, sentence F1}} \\
+First 20\% $-$ A2R & 1.46 & $-$0.98, 4.18 & 0.58 & $-$1.00, 2.26 & 0.92 & $-$1.63, 3.61 & 0.99 \\
+First 20\% $-$ A2R+NI & 0.56 & $-$1.76, 3.56 & 4.28 & 1.96, 6.78 & 3.83 & 1.25, 6.47 & 2.89 \\
+First 20\% $-$ A2R+NI\textsubscript{rel} & 5.35 & 2.38, 8.50 & 3.53 & 1.51, 5.68 & 4.09 & 1.04, 7.37 & 4.32 \\
+A2R\textsubscript{D} $-$ A2R & 3.56 & 1.36, 5.95 & 1.63 & 0.20, 3.08 & 0.90 & $-$1.20, 3.13 & 2.03 \\
+A2R\textsubscript{D}+NI $-$ A2R+NI & 6.69 & 5.19, 8.24 & 2.48 & 0.43, 4.61 & 3.65 & 1.53, 5.91 & 4.27 \\
+A2R\textsubscript{D}+NI\textsubscript{rel} $-$ A2R+NI\textsubscript{rel} & 6.36 & 3.70, 9.12 & 3.83 & 2.28, 5.44 & 5.30 & 2.57, 8.22 & 5.16 \\
+FG\textsubscript{D} $-$ FG & $-$0.17 & $-$0.79, 0.47 & 0.26 & $-$0.22, 0.75 & 1.02 & 0.47, 1.60 & 0.37 \\
+A2R\textsubscript{D}+PoE $-$ A2R\textsubscript{D} & 3.38 & 0.13, 6.38 & $-$3.85 & $-$5.90, $-$1.94 & 4.27 & 2.52, 6.01 & 1.27 \\
+FG\textsubscript{D}+PoE $-$ FG\textsubscript{D} & $-$0.30 & $-$0.99, 0.33 & $-$0.35 & $-$1.03, 0.32 & $-$1.23 & $-$2.06, $-$0.42 & $-$0.63 \\
+FG-X+PoE $-$ FG-X & 20.86 & 18.40, 23.38 & $-$20.88 & $-$23.03, $-$18.73 & $-$2.58 & $-$3.28, $-$1.94 & $-$0.87 \\
+BM25 $-$ FG-X+PoE & 8.65 & 6.49, 10.93 & 27.42 & 24.77, 30.04 & 10.27 & 8.12, 12.43 & 15.45 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{MultiRC, F1 on late evidence}} \\
+A2R $-$ Random & $-$4.65 & $-$6.55, $-$2.76 & $-$8.73 & $-$10.65, $-$6.74 & $-$3.18 & $-$5.74, $-$0.52 & $-$5.52 \\
+A2R+NI $-$ Random & $-$6.02 & $-$7.95, $-$4.13 & $-$5.41 & $-$7.83, $-$2.81 & $-$5.72 & $-$7.80, $-$3.53 & $-$5.72 \\
+A2R+NI\textsubscript{rel} $-$ Random & $-$3.45 & $-$5.58, $-$1.42 & $-$6.28 & $-$8.20, $-$4.23 & $-$2.26 & $-$4.41, $-$0.14 & $-$4.00 \\
+FG-X $-$ Random & 5.32 & 2.29, 8.32 & 26.13 & 23.52, 28.81 & 26.25 & 23.29, 29.16 & 19.23 \\
+FG-X+PoE $-$ FG-X & 20.83 & 18.04, 23.66 & $-$21.75 & $-$24.35, $-$19.12 & $-$2.16 & $-$2.84, $-$1.52 & $-$1.03 \\
+BM25 $-$ FG-X+PoE & 7.06 & 4.42, 9.82 & 28.77 & 25.48, 32.11 & 8.96 & 6.25, 11.72 & 14.93 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{MultiRC, macro F1}} \\
+A2R+NI $-$ A2R & 0.89 & $-$0.59, 2.36 & $-$3.62 & $-$5.30, $-$1.95 & $-$2.97 & $-$4.53, $-$1.46 & $-$1.90 \\
+A2R+NI\textsubscript{rel} $-$ A2R & $-$4.07 & $-$5.51, $-$2.70 & $-$2.98 & $-$4.57, $-$1.50 & $-$3.15 & $-$5.07, $-$1.18 & $-$3.40 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{MultiRC, accuracy}} \\
+A2R\textsubscript{D}+PoE $-$ A2R\textsubscript{D} & 0.62 & $-$1.09, 2.34 & $-$0.19 & $-$1.37, 0.98 & 1.75 & $-$0.06, 3.67 & 0.73 \\
+FG\textsubscript{D}+PoE $-$ FG\textsubscript{D} & $-$0.64 & $-$1.58, 0.31 & $-$1.63 & $-$3.16, $-$0.06 & 0.23 & $-$0.49, 0.95 & $-$0.68 \\
+FG-X+PoE $-$ FG-X & $-$0.21 & $-$2.15, 1.82 & $-$2.08 & $-$3.40, $-$0.77 & 1.82 & 0.67, 3.02 & $-$0.16 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{FEVER, sentence F1}} \\
+First 20\% $-$ A2R & 0.36 & $-$0.46, 1.18 & 1.27 & 0.47, 2.10 & 3.93 & 2.98, 4.90 & 1.85 \\
+First 20\% $-$ A2R+NI & 0.26 & $-$0.45, 1.00 & 0.27 & $-$0.37, 0.91 & 1.03 & 0.29, 1.80 & 0.52 \\
+First 20\% $-$ A2R+NI\textsubscript{rel} & 7.91 & 6.15, 9.75 & 0.04 & $-$0.28, 0.42 & 1.01 & 0.08, 1.98 & 2.99 \\
+A2R\textsubscript{D} $-$ A2R & $-$7.99 & $-$9.68, $-$6.32 & $-$5.87 & $-$7.13, $-$4.65 & $-$5.79 & $-$7.07, $-$4.54 & $-$6.55 \\
+A2R\textsubscript{D}+NI $-$ A2R+NI & $-$16.30 & $-$18.75, $-$13.87 & $-$6.51 & $-$7.70, $-$5.37 & $-$4.30 & $-$5.41, $-$3.20 & $-$9.04 \\
+A2R\textsubscript{D}+NI\textsubscript{rel} $-$ A2R+NI\textsubscript{rel} & $-$9.49 & $-$11.01, $-$7.96 & $-$4.99 & $-$6.11, $-$3.87 & $-$4.35 & $-$5.49, $-$3.24 & $-$6.28 \\
+FG\textsubscript{D} $-$ FG & $-$5.69 & $-$7.70, $-$3.69 & $-$4.47 & $-$6.00, $-$3.02 & $-$6.66 & $-$8.30, $-$5.08 & $-$5.61 \\
+A2R\textsubscript{D}+PoE $-$ A2R\textsubscript{D} & 2.11 & 0.82, 3.38 & 1.15 & $-$0.11, 2.36 & $-$2.41 & $-$3.65, $-$1.17 & 0.28 \\
+FG\textsubscript{D}+PoE $-$ FG\textsubscript{D} & $-$2.74 & $-$4.16, $-$1.35 & $-$4.29 & $-$5.63, $-$3.04 & $-$0.94 & $-$2.21, 0.31 & $-$2.65 \\
+FG-X+PoE $-$ FG-X & 16.50 & 14.61, 18.42 & 9.74 & 8.27, 11.24 & 7.12 & 5.70, 8.57 & 11.12 \\
+BM25 $-$ FG-X+PoE & 19.00 & 16.91, 21.15 & 29.52 & 27.26, 31.80 & 23.01 & 20.78, 25.28 & 23.84 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{FEVER, F1 on late evidence}} \\
+A2R $-$ Random & $-$10.72 & $-$12.54, $-$8.85 & $-$12.11 & $-$13.73, $-$10.54 & $-$10.33 & $-$12.04, $-$8.66 & $-$11.05 \\
+A2R+NI $-$ Random & $-$12.32 & $-$14.02, $-$10.62 & $-$13.14 & $-$14.83, $-$11.46 & $-$11.61 & $-$13.38, $-$9.91 & $-$12.36 \\
+A2R+NI\textsubscript{rel} $-$ Random & $-$1.84 & $-$3.80, 0.18 & $-$14.53 & $-$15.90, $-$13.23 & $-$10.96 & $-$12.92, $-$9.06 & $-$9.11 \\
+FG-X $-$ Random & 5.49 & 2.84, 8.27 & $-$2.13 & $-$4.14, $-$0.05 & 14.03 & 11.30, 16.84 & 5.80 \\
+FG-X+PoE $-$ FG-X & 22.12 & 18.70, 25.58 & 17.24 & 14.33, 20.18 & 10.01 & 7.65, 12.42 & 16.46 \\
+BM25 $-$ FG-X+PoE & $-$1.21 & $-$3.63, 1.24 & 10.80 & 7.73, 13.91 & 2.08 & $-$0.59, 4.70 & 3.89 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{FEVER, macro F1}} \\
+A2R+NI $-$ A2R & $-$0.21 & $-$1.35, 0.84 & 0.96 & 0.16, 1.83 & 3.44 & 2.15, 4.77 & 1.40 \\
+A2R+NI\textsubscript{rel} $-$ A2R & $-$9.17 & $-$11.43, $-$6.99 & 1.29 & 0.55, 2.09 & 3.90 & 2.73, 5.06 & $-$1.33 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{FEVER, accuracy}} \\
+A2R\textsubscript{D}+PoE $-$ A2R\textsubscript{D} & 0.02 & $-$0.77, 0.79 & 0.23 & $-$0.56, 1.01 & 2.44 & 1.66, 3.20 & 0.89 \\
+FG\textsubscript{D}+PoE $-$ FG\textsubscript{D} & 5.11 & 4.32, 5.93 & 7.77 & 6.96, 8.59 & 4.91 & 4.11, 5.70 & 5.93 \\
+FG-X+PoE $-$ FG-X & $-$0.08 & $-$0.92, 0.76 & $-$4.24 & $-$5.13, $-$3.37 & 0.90 & 0.20, 1.62 & $-$1.14 \\
+\bottomrule
+\end{tabular}
+\caption{Further paired differences on MultiRC and FEVER, computed as in Table~\ref{tab:sentence-paired}: position, document attention (subscript D) and product of experts (PoE). First 20\% and BM25 are evaluated once and compared with the model of each seed; Random: random sentences drawn with the same seed.}
+\label{tab:sentence-paired-new}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+& \multicolumn{2}{c}{Seed 1} & \multicolumn{2}{c}{Seed 2} & \multicolumn{2}{c}{Seed 3} & Mean \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(l){8-8}
+Difference & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{MultiRC, sentence F1}} \\
+TG-R $-$ FG-R & $-$7.20 & $-$8.84, $-$5.57 & $-$10.37 & $-$12.22, $-$8.50 & $-$8.98 & $-$10.54, $-$7.39 & $-$8.85 \\
+FG-R $-$ Relevance & $-$1.71 & $-$2.42, $-$1.02 & $-$1.44 & $-$2.09, $-$0.83 & $-$0.98 & $-$1.58, $-$0.42 & $-$1.38 \\
+TG-R $-$ Relevance & $-$8.91 & $-$10.57, $-$7.12 & $-$11.81 & $-$13.61, $-$9.93 & $-$9.96 & $-$11.52, $-$8.28 & $-$10.22 \\
+Relevance $-$ BM25 & 3.66 & 2.42, 4.99 & 3.66 & 2.42, 4.99 & 3.66 & 2.42, 4.99 & 3.66 \\
+FG-R $-$ BM25 & 1.95 & 0.81, 3.15 & 2.22 & 1.07, 3.42 & 2.68 & 1.58, 3.84 & 2.28 \\
+TG-R $-$ BM25 & $-$5.24 & $-$7.18, $-$3.18 & $-$8.15 & $-$10.14, $-$6.06 & $-$6.30 & $-$8.12, $-$4.36 & $-$6.56 \\
+FG-R $-$ FG-X & 31.46 & 28.29, 34.69 & 8.75 & 6.83, 10.71 & 10.37 & 8.35, 12.38 & 16.86 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{MultiRC, F1 on late evidence}} \\
+TG-R $-$ FG-R & $-$7.35 & $-$9.69, $-$4.86 & $-$9.69 & $-$12.24, $-$7.14 & $-$8.61 & $-$10.96, $-$6.22 & $-$8.55 \\
+FG-R $-$ Relevance & $-$1.51 & $-$2.27, $-$0.76 & $-$1.31 & $-$1.96, $-$0.70 & $-$0.88 & $-$1.46, $-$0.34 & $-$1.23 \\
+TG-R $-$ Relevance & $-$8.86 & $-$11.23, $-$6.28 & $-$11.00 & $-$13.44, $-$8.44 & $-$9.48 & $-$11.81, $-$7.07 & $-$9.78 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{MultiRC, accuracy}} \\
+TG-R $-$ FG-R & $-$0.83 & $-$2.53, 0.95 & 0.85 & $-$0.36, 2.15 & 0.78 & $-$0.64, 2.24 & 0.27 \\
+Relevance $-$ FG-R & 0.41 & $-$1.02, 1.93 & 0.50 & $-$0.46, 1.47 & 3.53 & 2.31, 4.66 & 1.48 \\
+FG-R $-$ A2R & 3.92 & 2.60, 5.31 & 3.82 & 2.31, 5.40 & 2.48 & 0.50, 4.52 & 3.40 \\
+TG-R $-$ A2R & 3.09 & 1.08, 5.16 & 4.66 & 2.90, 6.48 & 3.26 & 0.86, 5.66 & 3.67 \\
+FG-R $-$ Query only & 5.24 & 3.65, 6.88 & 4.48 & 2.59, 6.44 & 3.05 & 0.98, 5.20 & 4.26 \\
+TG-R $-$ Query only & 4.41 & 2.12, 6.76 & 5.32 & 3.21, 7.48 & 3.84 & 1.35, 6.39 & 4.52 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{FEVER, sentence F1}} \\
+TG-R $-$ FG-R & 0.94 & 0.12, 1.74 & 1.28 & 0.56, 1.99 & 0.57 & $-$0.11, 1.24 & 0.93 \\
+FG-R $-$ Relevance & 4.51 & 3.77, 5.30 & 5.09 & 4.23, 5.99 & 4.95 & 4.13, 5.80 & 4.85 \\
+TG-R $-$ Relevance & 5.45 & 4.35, 6.58 & 6.37 & 5.30, 7.50 & 5.52 & 4.47, 6.62 & 5.78 \\
+Relevance $-$ BM25 & 3.44 & 2.50, 4.36 & 3.44 & 2.50, 4.36 & 3.44 & 2.50, 4.36 & 3.44 \\
+FG-R $-$ BM25 & 7.95 & 6.94, 9.00 & 8.53 & 7.46, 9.64 & 8.39 & 7.34, 9.47 & 8.29 \\
+TG-R $-$ BM25 & 8.89 & 7.75, 10.04 & 9.81 & 8.68, 10.95 & 8.96 & 7.84, 10.11 & 9.22 \\
+FG-R $-$ FG-X & 43.46 & 41.24, 45.67 & 47.78 & 45.76, 49.80 & 38.52 & 36.24, 40.85 & 43.25 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{FEVER, F1 on late evidence}} \\
+TG-R $-$ FG-R & 1.66 & $-$0.08, 3.36 & 0.87 & $-$0.67, 2.37 & 2.02 & 0.69, 3.38 & 1.52 \\
+FG-R $-$ Relevance & 10.64 & 8.94, 12.45 & 12.51 & 10.61, 14.55 & 11.93 & 10.10, 13.86 & 11.69 \\
+TG-R $-$ Relevance & 12.30 & 9.83, 14.87 & 13.37 & 10.94, 15.92 & 13.95 & 11.59, 16.49 & 13.21 \\
+\addlinespace
+\multicolumn{8}{@{}l}{\emph{FEVER, accuracy}} \\
+TG-R $-$ FG-R & 2.50 & 1.79, 3.23 & 2.14 & 1.41, 2.88 & 3.40 & 2.66, 4.15 & 2.68 \\
+FG-R $-$ A2R & 1.55 & 0.60, 2.48 & 2.26 & 1.37, 3.17 & 2.49 & 1.67, 3.31 & 2.10 \\
+TG-R $-$ A2R & 4.06 & 3.24, 4.87 & 4.40 & 3.59, 5.23 & 5.89 & 5.01, 6.80 & 4.78 \\
+FG-R $-$ Query only & 7.42 & 6.32, 8.53 & 8.17 & 7.11, 9.25 & 6.17 & 5.16, 7.19 & 7.25 \\
+TG-R $-$ Query only & 9.92 & 8.92, 10.93 & 10.31 & 9.28, 11.34 & 9.58 & 8.53, 10.65 & 9.94 \\
+\bottomrule
+\end{tabular}
+\caption{Paired differences for the models with a relevance encoder, computed as in Table~\ref{tab:sentence-paired}. Relevance: the untrained relevance model; its accuracy on MultiRC is that of a predictor trained on its selections with the same seed. Relevance (F1), BM25 and the query-only model are evaluated once and compared with the model of each seed.}
+\label{tab:sentence-paired-rel}
+\end{table*}
+
+% ===========================================================================
+\section{Other Remedies on USR}
+\label{app:remedies}
+% ===========================================================================
+
+\paragraph{Settings.} All runs are A2R or A2R+NI in \TAIL{} with single tokens and seeds 1 to 3, trained and evaluated as in Table~\ref{tab:hyper}. Except where noted, each differs from the run of Table~\ref{tab:main} with the same seed only in the option described below; we fixed every setting before the runs.
+\begin{itemize}
+  \setlength\itemsep{1pt}
+  \item \textbf{DR} \citep{liu2023dr} trains the rationale-based predictor with the generator's learning rate times the selection rate, $0.2 \cdot 2 \cdot 10^{-5} = 4 \cdot 10^{-6}$.
+  \item \textbf{VER} \citep{liu-etal-2025-exploring} perturbs the selection during training: in every review, 20\% of the selected word tokens (rounded) are replaced in the mask by randomly drawn unselected word tokens of the same review before the rationale-based predictor reads the selection. Validation and test use the selection itself. \citet{liu-etal-2025-exploring} flip each selected token with probability $p$ and then as many unselected tokens, with $p = 0.3$; we swap a fixed share of 20\%, the noise level of NI.
+  \item \textbf{Coupling} adds a straight-through path from $\mathcal{L}_r$ to the generator. Each token of the rationale enters the rationale-based predictor with its input embedding multiplied by a gate $g = 1 + \beta\,(\log \alpha - \sg[\log \alpha])$, where $\alpha$ is the generator's attention summed over the wordpieces of the selected word the token belongs to, and $\beta = 1$. The gate equals 1, so the predictor's input is unchanged, but the gradient of $\mathcal{L}_r$ with respect to $g$ reaches $\log \alpha$ and thus the generator. The gate needs the word-level extraction of NI, so A2R+coupling uses NI with $p = 0$: its predictor is trained on whole selected words rather than on the selected wordpieces, and its difference from A2R is not due to the coupling alone. A2R+NI+coupling differs from A2R+NI only in the gate.
+\end{itemize}
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+& & & & & \multicolumn{2}{c}{Random sel.} \\
+\cmidrule(l){6-7}
+Model & Acc & F1 & IOU & Stop & Acc & One cl. \\
+\midrule
+A2R & 89.1 & 19.4\textsubscript{3.4} & 19.0 & .64 & 50.7 & 99 \\
+\ + DR & 88.7 & 22.8\textsubscript{5.9} & 23.1 & .57 & 52.9 & 96 \\
+\ + VER & 84.8 & 24.0\textsubscript{5.0} & 25.2 & .65 & 55.3 & 93 \\
+\ + coupling & 92.3 & 14.6\textsubscript{4.3} & 11.2 & .62 & 55.5 & 83 \\
+\ + NI & 88.6 & 24.5\textsubscript{6.2} & 27.1 & .62 & 57.4 & 86 \\
+\ + NI + coupling & 91.0 & 15.5\textsubscript{3.3} & 13.2 & .61 & 54.5 & 89 \\
+FG & 90.9 & 31.5\textsubscript{0.2} & 30.5 & .42 & 74.1 & 55 \\
+\bottomrule
+\end{tabular}
+\caption{Other remedies on USR, \TAIL, single tokens (mean over seeds 1--3; subscripts: standard deviation; precision and recall of DR and VER in Table~\ref{tab:main}). Stop: share of stopwords and punctuation among the selected words. Random sel.: accuracy of the model's rationale-based predictor on random selections of the same size, and the share (\%) of reviews it assigns to its more frequent class. FG: the FG+PS model evaluated with single tokens, as in Table~\ref{tab:main}.}
+\label{tab:remedies}
+\end{table}
+
+\paragraph{Results.} Table~\ref{tab:remedies} gives the means and Table~\ref{tab:remedies-paired} the paired differences. DR and VER raise the F1 of A2R by 3.38 and 4.60 points on average, mostly in seed 2 (by 10.21 and 11.86 points), while DR loses 0.87 points in seed 1 and VER 3.41 in seed 3; VER also lowers accuracy in seeds 1 and 3, by 6.50 and 11.80 points. Their predictors read an encoding in five of six runs: these are 50.3--54.8\% accurate on random selections and put more than 94\% of them in one class. Only VER in seed 2 is 64.8\% accurate (81\% in one class), and it is the most plausible of these runs (29.6 F1). The accuracy is the more reliable signal of an encoding: with coupling, it stays at 51--57\%, although four of six runs put fewer than 90\% of the random selections in one class. Coupling lowers F1 in every seed with NI and in two of three seeds without it, raises accuracy in five of six runs, and gives the two least plausible runs on USR (9.8 and 11.7 F1). The exposure of A2R+NI+coupling is 1.00--1.05 over the epochs of training (A2R+NI: 1.02--1.08), so the gradient does not teach the generator to avoid the words that NI replaces. The frozen generator is more plausible than every run of this appendix in every seed. The runs kept epochs 1 to 5 and took 4.0 to 8.3 hours each (1.3--1.7 hours per epoch); none reached the time limit of 9.5 hours.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+& \multicolumn{2}{c}{Seed 1} & \multicolumn{2}{c}{Seed 2} & \multicolumn{2}{c}{Seed 3} & Mean \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(l){8-8}
+Difference & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ & 95\% CI & $\Delta$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Token F1}} \\
+A2R+DR $-$ A2R & $-$0.87 & $-$1.26, $-$0.50 & 10.21 & 9.44, 11.00 & 0.81 & $-$0.23, 1.88 & 3.38 \\
+A2R+VER $-$ A2R & 5.35 & 4.37, 6.35 & 11.86 & 11.32, 12.39 & $-$3.41 & $-$4.37, $-$2.43 & 4.60 \\
+\addlinespace
+A2R+coupling $-$ A2R & $-$1.21 & $-$1.96, $-$0.44 & 0.25 & $-$0.20, 0.70 & $-$13.53 & $-$14.45, $-$12.61 & $-$4.83 \\
+A2R+NI+coupling $-$ A2R+NI & $-$1.81 & $-$2.16, $-$1.45 & $-$10.90 & $-$11.40, $-$10.41 & $-$14.25 & $-$14.91, $-$13.62 & $-$8.99 \\
+\addlinespace
+FG $-$ A2R+DR & 15.15 & 14.49, 15.81 & 3.37 & 2.90, 3.83 & 7.56 & 6.94, 8.17 & 8.69 \\
+FG $-$ A2R+VER & 8.92 & 8.24, 9.61 & 1.72 & 1.38, 2.07 & 11.78 & 11.20, 12.35 & 7.48 \\
+FG $-$ A2R+coupling & 15.48 & 14.89, 16.06 & 13.33 & 12.83, 13.83 & 21.90 & 21.29, 22.51 & 16.91 \\
+FG $-$ A2R+NI+coupling & 13.71 & 12.96, 14.47 & 19.63 & 19.00, 20.25 & 14.53 & 13.86, 15.21 & 15.96 \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Accuracy}} \\
+A2R+DR $-$ A2R & $-$1.45 & $-$2.85, $-$0.05 & 1.35 & $-$0.20, 2.90 & $-$1.20 & $-$2.65, 0.25 & $-$0.43 \\
+A2R+VER $-$ A2R & $-$6.50 & $-$8.40, $-$4.60 & 5.20 & 3.55, 6.90 & $-$11.80 & $-$13.90, $-$9.75 & $-$4.37 \\
+\addlinespace
+A2R+coupling $-$ A2R & 0.80 & $-$0.75, 2.35 & 5.95 & 4.30, 7.60 & 2.80 & 1.55, 4.05 & 3.18 \\
+A2R+NI+coupling $-$ A2R+NI & 3.90 & 2.50, 5.30 & 5.05 & 3.35, 6.85 & $-$1.70 & $-$2.95, $-$0.50 & 2.42 \\
+\addlinespace
+FG $-$ A2R+DR & 2.90 & 1.30, 4.50 & 3.20 & 1.75, 4.65 & 0.35 & $-$1.15, 1.85 & 2.15 \\
+FG $-$ A2R+VER & 7.95 & 6.20, 9.70 & $-$0.65 & $-$1.90, 0.60 & 10.95 & 8.80, 13.10 & 6.08 \\
+FG $-$ A2R+coupling & 0.65 & $-$0.65, 1.95 & $-$1.40 & $-$2.60, $-$0.20 & $-$3.65 & $-$4.95, $-$2.40 & $-$1.47 \\
+FG $-$ A2R+NI+coupling & $-$0.50 & $-$1.85, 0.85 & 1.00 & $-$0.30, 2.35 & $-$1.00 & $-$2.30, 0.30 & $-$0.17 \\
+\bottomrule
+\end{tabular}
+\caption{Paired differences between the other remedies and the models of Table~\ref{tab:paired} trained with the same seed, evaluated in \TAIL{} (percentage points; 95\% confidence intervals from a paired bootstrap over the 2,000 test reviews with 10,000 resamples; Mean: over the three seeds). FG: the FG+PS model evaluated with single-token selection.}
+\label{tab:remedies-paired}
+\end{table*}
+
+% ===========================================================================
+\section{HateXplain}
+\label{app:hatexplain}
+% ===========================================================================
+
+\paragraph{Setup.} HateXplain \citep{mathew2021hatexplain} contains social-media posts that several annotators labeled as hate speech, offensive or normal, marking the words that explain a label other than normal. Following \citet{ruggeri-signorelli-2025-interlocking}, we keep the posts of at most 30 tokens, merge hate speech and offensive into one class, which we call toxic, and count a word as annotated if more than half of the annotators who marked any words marked it. This leaves 10,783, 1,369 and 1,355 posts for training, validation and test. In the test set, 58.4\% of the posts are toxic; a post has 15.5 words, and a toxic one 2.4 annotated words, on average. Models select 10\% of the wordpieces (at least one, never a special token) and train for up to 30 epochs with patience 2. PS uses $w = 3$ in training and evaluation, and NI $p = 0.2$. F1 is the micro F1 over words.
+
+\paragraph{Learning rate.} The scorer and the classifier of the frozen generator learn at $10^{-3}$ here. At $2 \cdot 10^{-5}$, the rate of all other components, the frozen generator is undertrained: the rationale-based predictor stops improving, which ends the training after 7 to 12 epochs, before the generator has converged. We chose the higher rate in a pilot on cached states, by the loss on held-out training posts; the pilot also measured F1 on the test posts. The validation posts agree with this choice: trained alone on 5,000 posts, the frozen generator reaches an F1 of 36 to 38 after 674 updates (one epoch of our runs) at $10^{-3}$, but only 31 to 34 after 8,088 at $2 \cdot 10^{-5}$. Table~\ref{tab:hatexplain} reports both rates.
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+& & & \multicolumn{2}{c}{Random selection} \\
+\cmidrule(l){4-5}
+Model & Acc & F1 & Acc & One class \\
+\midrule
+A2R & 74.1\textsubscript{1.9} & 41.2\textsubscript{1.2} & 49.2 & 88 \\
+\ + NI & 66.8\textsubscript{4.0} & 41.1\textsubscript{1.1} & 47.6 & 80 \\
+FG & 72.8\textsubscript{2.4} & 40.4\textsubscript{1.4} & 49.9 & 85 \\
+FG + PS & 72.1\textsubscript{1.1} & 35.1\textsubscript{1.3} & 53.9 & 76 \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Frozen generator at learning rate $2 \cdot 10^{-5}$}} \\
+FG & 67.9\textsubscript{1.6} & 34.0\textsubscript{0.6} & 57.0 & 62 \\
+FG + PS & 68.0\textsubscript{1.0} & 31.6\textsubscript{0.5} & 57.7 & 53 \\
+\midrule
+Random selection & -- & 13.9 & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{HateXplain (mean over seeds 1--3; subscripts: standard deviation). Random selection: accuracy of the model's predictor on random selections of the same size, and the share (\%) of posts it assigns to its more frequent class.}
+\label{tab:hatexplain}
+\end{table}
+
+\paragraph{Random selections.} The predictor of A2R is 49.2\% accurate on random selections and assigns 88\% of them to one class (Table~\ref{tab:hatexplain}), close to the pattern that shows an encoding on USR (\S\ref{sec:discussion}). Here, it does not. A random selection has 1.9 words on average and contains an annotated word in only 35\% of the toxic posts (on USR: an annotated token in 88--89\% of the reviews). If it contains one, the predictor calls 38.6\% of the toxic posts toxic, otherwise 4.8\%, as for normal posts (5.1\%): it reads the content of the words, but most random selections have none to read. The predictor of FG, whose generator has little capacity to encode the label, behaves in the same way (44.8\%, 7.1\% and 8.6\%). Low accuracy on random selections therefore indicates an encoding only if random selections usually contain words that express the label.
+
+\paragraph{Plausibility.} Freezing neither helps nor clearly hurts on these posts. The F1 of FG differs from that of A2R by $-1.08$, $-2.32$ and $+0.94$ points in seeds 1 to 3, significantly only in seed 2 (mean $-0.82$, 95\% CI $-1.80$ to $0.16$), and its accuracy by $-0.15$, $-4.65$ and $+0.74$ (mean $-1.35$, CI $-2.88$ to $0.15$). Phrase selection lowers the F1 of FG in every seed, by 5.3 points on average: annotated spans have only 2.0 words on average. The undertrained FG is 5.2 to 7.3 F1 points less plausible than FG at the higher rate, which would make freezing look harmful (7.2 points below A2R on average). NI changes the F1 of A2R by $-2.5$, $+1.0$ and $+1.3$ points and lowers its accuracy by 7.4 points on average. The exposure of A2R+NI is 0.78--0.89 rather than 1, but this does not show that the generator learned to avoid the noise: trained without noise, A2R selects about as few stopwords and punctuation marks (7\% vs.\ 6\% of the selected words), and these have higher replacement weights than content words (1.49 vs.\ 0.72 on average).
+
+\end{document}

@@ -14,12 +14,13 @@ from termcolor import colored
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer, logging
 
+from averaging import AveragedGenerator, check_vocabulary, imitation_loss, load_generators, train_alone
 from metrics import (normalized_faithfulness, plausibility, reference_points,
                      safe_div, selection_counts, selection_report,
                      to_gold_words)
 from models import (BlackBoxPredictor, FullTextClassifier, RationaleExtractor,
-                    RationaleExtractorFactory, RationalePredictor,
-                    SelectorFactory, get_replacement_probs, get_selectable)
+                    RationaleExtractorFactory, RationalePredictor, SelectorFactory, StrengthPredictor,
+                    classification_loss, generator_parameters, get_replacement_probs, get_selectable, start_with_side)
 from movies import REPLACEMENT_PROBS, DataLoaderFactory
 from noise import (SCHEDULES, SIGNALS, ConstantSchedule, create_noise_schedule,
                    js_div_per_example, normalized_attention_entropy)
@@ -75,6 +76,30 @@ def parse_args():
     parser.add_argument('--time_limit_hours', type = float, default = None)
     # Use only the first layers of the generator's encoder
     parser.add_argument('--generator_layers', type = int, default = None)
+    # Encoder of the generator, if it is not --model, and its version on the Hugging Face Hub
+    parser.add_argument('--generator_model', type = str, default = None)
+    parser.add_argument('--generator_revision', type = str, default = None)
+    # Train the generator alone, as the attention-based predictor: no rationale-based
+    # predictor, no closeness term (averaging.py)
+    parser.add_argument('--generator_only', action = "store_true")
+    # Runs whose generators are averaged. They are not trained further; training
+    # fits the rationale-based predictor to their selections
+    parser.add_argument('--generators', type = str, nargs = '+', default = None)
+    # With --generator_only: the generator learns the mean attention of the generators of
+    # these runs instead of the label, and can then take the place of their average
+    parser.add_argument('--imitate', type = str, nargs = '+', default = None)
+    # With --imitate: for every teacher, the share of random selections that its predictor assigns to class 1
+    # (sides.py). Its attention then counts by its evidence for the label of the text (averaging.py)
+    parser.add_argument('--teacher_random_positive', type = float, nargs = '+', default = None)
+    # Trains with the objective as published (standard_objective). The released code deviates from it:
+    # above all, it applies the softmax twice, which leaves confident mistakes almost without a gradient
+    parser.add_argument('--standard_loss', action = "store_true")
+    # Starts the scorer of the generator in the direction of its classifier's evidence for
+    # one class (0 or 1), so that it looks for this class. By default, chance decides.
+    parser.add_argument('--start_side', type = int, choices = [0, 1], default = None)
+    # Lets the attention of the generator follow the strength of the evidence, whichever class it
+    # speaks for (StrengthPredictor), so that there is no side to choose
+    parser.add_argument('--strength_attention', action = "store_true")
     # Rank tokens by attention averaged over this many tokens (odd number)
     parser.add_argument('--selection_window', type = int, default = 1)
     # Which end of a text longer than max_length to cut off: right keeps the
@@ -86,6 +111,8 @@ def parse_args():
     parser.add_argument('--device', type = str, default = 'cuda')
     # Optimizer BB: pytorch optim.Adam defaults
     parser.add_argument('--bb_lr', type = float, default = 2e-5)
+    # Learning rate of the two linear layers of a student (--imitate), if it is not --bb_lr
+    parser.add_argument('--bb_head_lr', type = float, default = None)
     # Optimizer RP pytorch optim.Adam defaults
     parser.add_argument('--rp_lr', type = float, default = 2e-5)
     # Freeze BERT weights
@@ -147,11 +174,44 @@ def main(args):
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast = True)
     tokenizer.truncation_side = args.truncation_side
 
-    bb_model = BlackBoxPredictor(num_labels = 2, model = args.model, freeze_encoder = args.freeze_encoder_bb, num_layers = args.generator_layers).to(args.device)
+    if args.strength_attention and (args.generators or args.imitate or args.start_side is not None):
+        raise ValueError("--strength_attention is for a generator that learns from the labels, without --start_side")
+    if args.generators:
+        if args.generator_only or args.inject_noise or args.selection_perturbation > 0:
+            raise ValueError("--generators fits the rationale-based predictor to fixed generators, without noise")
+        bb_model = load_generators(args.generators, tokenizer, args.device)
+    else:
+        if args.generator_model:
+            check_vocabulary(args.generator_model, args.generator_revision, tokenizer)
+        generator = StrengthPredictor if args.strength_attention else BlackBoxPredictor
+        bb_model = generator(num_labels = 2, model = args.generator_model or args.model, freeze_encoder = args.freeze_encoder_bb,
+                             num_layers = args.generator_layers, revision = args.generator_revision).to(args.device)
+    if args.start_side is not None:
+        if args.generators or args.imitate:
+            raise ValueError("--start_side is for a generator that learns from the labels")
+        start_with_side(bb_model, args.start_side)
     print(f"Black Box Predictor: {get_num_params(bb_model)} parameters")
 
-    rp_model = RationalePredictor(num_labels = 2, model = args.model, freeze_encoder = args.freeze_encoder_rp).to(args.device)
-    print(f"Rationale Predictor: {get_num_params(rp_model)} parameters")
+    if args.bb_head_lr is not None and not args.imitate:
+        raise ValueError("--bb_head_lr is for a generator that learns from others (--imitate)")
+    teachers = None
+    if args.teacher_random_positive is not None and not args.imitate:
+        raise ValueError("--teacher_random_positive is for a generator that learns from others (--imitate)")
+    if args.imitate:
+        if not args.generator_only:
+            raise ValueError("--imitate trains a generator alone, use it with --generator_only")
+        if args.train:
+            teachers = load_generators(args.imitate, tokenizer, args.device, args.teacher_random_positive)
+
+    rp_model = None
+    if args.generator_only:
+        if args.inject_noise or args.selection_perturbation > 0:
+            raise ValueError("--generator_only has no rationale-based predictor, so there is nothing to inject noise into")
+    else:
+        rp_model = RationalePredictor(num_labels = 2, model = args.model, freeze_encoder = args.freeze_encoder_rp).to(args.device)
+        print(f"Rationale Predictor: {get_num_params(rp_model)} parameters")
+        rp_model.standard_loss = args.standard_loss
+    bb_model.standard_loss = args.standard_loss
 
     rationale_selector = SelectorFactory(args.sparsity, args.max_length, tokenizer.pad_token_id, args.device, args.seed, args.selection_window).create_selector(args.selection_method)
 
@@ -189,47 +249,50 @@ def main(args):
             subset = args.valid_subset
         ).create_dataloader("valid", False)
 
-        bb_optimizer = optim.Adam(bb_model.parameters(), args.bb_lr)
-        rp_optimizer = optim.Adam(rp_model.parameters(), args.rp_lr)
-
-        validation_rationale_extractor = RationaleExtractor(tokenizer, args.device)
-
-        if args.inject_noise:
-            if args.ctrl_target is None:
-                args.ctrl_target = {'entropy': 0.8, 'exposure': 0.8}.get(args.ctrl_signal, 0.05)
-            noise_schedule = create_noise_schedule(
-                args = args,
-                steps_per_epoch = len(train_loader),
-                total_steps = args.num_epochs * len(train_loader)
-            )
+        if args.generator_only or args.generators:
+            train_separately(args, bb_model, rp_model, train_loader, valid_loader, checkpoint_dir, rationale_selector, rationale_extractor, selectable_fn, teachers)
         else:
-            noise_schedule = ConstantSchedule(p = 0.0)
+            bb_optimizer = optim.Adam(bb_model.parameters(), args.bb_lr)
+            rp_optimizer = optim.Adam(rp_model.parameters(), args.rp_lr)
 
-        train(
-            bb_model = bb_model,
-            bb_optimizer = bb_optimizer,
-            rp_model = rp_model,
-            rp_optimizer = rp_optimizer,
-            train_loader = train_loader,
-            valid_loader = valid_loader,
-            eval_every = len(train_loader),
-            device = args.device,
-            proximity = args.proximity,
-            num_epochs = args.num_epochs,
-            patience = args.patience,
-            checkpoint_dir = checkpoint_dir,
-            rationale_selector = rationale_selector,
-            rationale_extractor = rationale_extractor,
-            validation_rationale_extractor = validation_rationale_extractor,
-            noise_schedule = noise_schedule,
-            selectable_fn = selectable_fn,
-            coupling_weight = args.coupling_weight,
-            evidence_noise = args.inject_noise and args.noise_target != 'rationale',
-            selection_perturbation = args.selection_perturbation,
-            perturbation_generator = torch.Generator().manual_seed(0 if args.seed is None else args.seed),
-            special_token_ids = (tokenizer.pad_token_id, tokenizer.sep_token_id, tokenizer.cls_token_id),
-            time_limit_hours = args.time_limit_hours,
-        )
+            validation_rationale_extractor = RationaleExtractor(tokenizer, args.device)
+
+            if args.inject_noise:
+                if args.ctrl_target is None:
+                    args.ctrl_target = {'entropy': 0.8, 'exposure': 0.8}.get(args.ctrl_signal, 0.05)
+                noise_schedule = create_noise_schedule(
+                    args = args,
+                    steps_per_epoch = len(train_loader),
+                    total_steps = args.num_epochs * len(train_loader)
+                )
+            else:
+                noise_schedule = ConstantSchedule(p = 0.0)
+
+            train(
+                bb_model = bb_model,
+                bb_optimizer = bb_optimizer,
+                rp_model = rp_model,
+                rp_optimizer = rp_optimizer,
+                train_loader = train_loader,
+                valid_loader = valid_loader,
+                eval_every = len(train_loader),
+                device = args.device,
+                proximity = args.proximity,
+                num_epochs = args.num_epochs,
+                patience = args.patience,
+                checkpoint_dir = checkpoint_dir,
+                rationale_selector = rationale_selector,
+                rationale_extractor = rationale_extractor,
+                validation_rationale_extractor = validation_rationale_extractor,
+                noise_schedule = noise_schedule,
+                selectable_fn = selectable_fn,
+                coupling_weight = args.coupling_weight,
+                evidence_noise = args.inject_noise and args.noise_target != 'rationale',
+                selection_perturbation = args.selection_perturbation,
+                perturbation_generator = torch.Generator().manual_seed(0 if args.seed is None else args.seed),
+                special_token_ids = (tokenizer.pad_token_id, tokenizer.sep_token_id, tokenizer.cls_token_id),
+                time_limit_hours = args.time_limit_hours,
+            )
 
     if args.evaluate:
         test_loader = DataLoaderFactory(
@@ -265,6 +328,41 @@ def main(args):
             aopc_bins = args.aopc_bins,
             save_attention = args.save_attention
         )
+
+def train_separately(args, bb_model, rp_model, train_loader, valid_loader, checkpoint_dir, rationale_selector, rationale_extractor, selectable_fn, teachers = None):
+    # The generator alone (--generator_only), on the label or on the attention of
+    # its teachers (--imitate), or the rationale-based predictor on the
+    # selections of finished generators (--generators)
+    def generator_loss(batch):
+        reviews_tokenized = batch.reviews_tokenized.to(args.device)
+        att_pred, _ = bb_model(**reviews_tokenized, selectable = selectable_fn(reviews_tokenized))
+        return classification_loss(att_pred, batch.labels_bb.to(args.device), args.standard_loss)
+
+    def student_loss(batch):
+        reviews_tokenized = batch.reviews_tokenized.to(args.device)
+        selectable = selectable_fn(reviews_tokenized)
+        labels = batch.labels_bb if args.teacher_random_positive is not None else None
+        return imitation_loss(bb_model(**reviews_tokenized, selectable = selectable)[1],
+                              teachers(**reviews_tokenized, selectable = selectable, labels = labels)[1])
+
+    def predictor_loss(batch):
+        batch.reviews_tokenized = batch.reviews_tokenized.to(args.device)
+        selectable = selectable_fn(batch.reviews_tokenized)
+        _, token_att = bb_model(**batch.reviews_tokenized, selectable = selectable)
+        hard_mask = rationale_selector(token_att = token_att, input_ids = batch.reviews_tokenized.input_ids, selectable = selectable)
+        rationale, _, _ = rationale_extractor(batch = batch, hard_mask = hard_mask)
+        return classification_loss(rp_model(**rationale), batch.labels_rp.to(args.device), args.standard_loss)
+
+    model, role, get_loss, lr, save = ((bb_model, "bb", student_loss if teachers else generator_loss, args.bb_lr, bb_model_save) if args.generator_only
+                                       else (rp_model, "rp", predictor_loss, args.rp_lr, rp_model_save))
+    train_alone(
+        model, role, get_loss, lr, train_loader, valid_loader, args.num_epochs, args.patience,
+        save = lambda model: print(f"Model saved to ==> {save(model, checkpoint_dir)}"),
+        save_metrics = lambda metrics: metrics_save(metrics, checkpoint_dir),
+        time_limit_hours = args.time_limit_hours,
+        parameters = generator_parameters(bb_model, args.bb_lr, args.bb_head_lr) if args.bb_head_lr is not None else None
+    )
+
 
 def train(
     bb_model,
@@ -604,9 +702,11 @@ def evaluate(
     aopc_bins = (),
     save_attention = False):
 
-    if checkpoint_dir is not None:
+    # averaged generators are loaded with their own runs; a generator trained alone has no predictor
+    if checkpoint_dir is not None and not isinstance(bb_model, AveragedGenerator):
         print('Loading BB model')
         bb_model_load(bb_model, checkpoint_dir)
+    if checkpoint_dir is not None and rp_model is not None:
         print('Loading RP model')
         rp_model_load(rp_model, checkpoint_dir)
 
@@ -677,7 +777,8 @@ def evaluate(
     review_count = 0
 
     bb_model.eval()
-    rp_model.eval()
+    if rp_model is not None:
+        rp_model.eval()
 
     with torch.no_grad():
         for batch in tqdm(test_loader):
@@ -701,32 +802,34 @@ def evaluate(
             # apply mask and recover rationale
             rationale, remainder, replace_ratio = rationale_extractor(batch, hard_mask)
             rratio += replace_ratio
-            # predict from rationale
-            hard_pred_logits = rp_model(**rationale)
-            hard_pred_probs = torch.sigmoid(hard_pred_logits)
-
-            y_pred.extend(torch.argmax(hard_pred_logits, 1).tolist())
-            y_pred_bb.extend(torch.argmax(att_pred, 1).tolist())
             y_true.extend(batch.labels)
+            y_pred_bb.extend(torch.argmax(att_pred, 1).tolist())
 
-            label_pred_probs = get_label_pred_probs(hard_pred_probs, batch.labels)
+            if rp_model is not None:
+                # predict from rationale
+                hard_pred_logits = rp_model(**rationale)
+                hard_pred_probs = torch.sigmoid(hard_pred_logits)
 
-            remainder_hard_pred_logits = rp_model(**remainder)
-            remainder_hard_pred_probs = torch.sigmoid(remainder_hard_pred_logits)
-            remainder_label_pred_probs = get_label_pred_probs(remainder_hard_pred_probs, batch.labels)
+                y_pred.extend(torch.argmax(hard_pred_logits, 1).tolist())
 
-            all_hard_pred_logits = rp_model(**batch.reviews_tokenized)
-            all_hard_pred_probs = torch.sigmoid(all_hard_pred_logits)
-            all_label_pred_probs = get_label_pred_probs(all_hard_pred_probs, batch.labels)
+                label_pred_probs = get_label_pred_probs(hard_pred_probs, batch.labels)
 
-            comp.extend((all_label_pred_probs - remainder_label_pred_probs).tolist())
-            suff.extend((all_label_pred_probs - label_pred_probs).tolist())
+                remainder_hard_pred_logits = rp_model(**remainder)
+                remainder_hard_pred_probs = torch.sigmoid(remainder_hard_pred_logits)
+                remainder_label_pred_probs = get_label_pred_probs(remainder_hard_pred_probs, batch.labels)
 
-            # The predictors already return probabilities, so the sigmoid above
-            # squashes them into [0.5, 0.73]. Same scores on actual probabilities:
-            all_label_probs = get_label_pred_probs(all_hard_pred_logits, batch.labels)
-            comp_prob.extend((all_label_probs - get_label_pred_probs(remainder_hard_pred_logits, batch.labels)).tolist())
-            suff_prob.extend((all_label_probs - get_label_pred_probs(hard_pred_logits, batch.labels)).tolist())
+                all_hard_pred_logits = rp_model(**batch.reviews_tokenized)
+                all_hard_pred_probs = torch.sigmoid(all_hard_pred_logits)
+                all_label_pred_probs = get_label_pred_probs(all_hard_pred_probs, batch.labels)
+
+                comp.extend((all_label_pred_probs - remainder_label_pred_probs).tolist())
+                suff.extend((all_label_pred_probs - label_pred_probs).tolist())
+
+                # The predictors already return probabilities, so the sigmoid above
+                # squashes them into [0.5, 0.73]. Same scores on actual probabilities:
+                all_label_probs = get_label_pred_probs(all_hard_pred_logits, batch.labels)
+                comp_prob.extend((all_label_probs - get_label_pred_probs(remainder_hard_pred_logits, batch.labels)).tolist())
+                suff_prob.extend((all_label_probs - get_label_pred_probs(hard_pred_logits, batch.labels)).tolist())
 
             # faithfulness according to an independent full-text classifier
             if judge is not None:
@@ -866,13 +969,13 @@ def evaluate(
         **diagnostics,
         "replace_ratio": rratio/len(test_loader),
         # as in Storek et al. (2023): rationale predictor, sigmoid of probabilities
-        "comp_suff": {"comprehensiveness": sum(comp)/rtotal, "sufficiency": sum(suff)/rtotal},
+        "comp_suff": {"comprehensiveness": sum(comp)/rtotal, "sufficiency": sum(suff)/rtotal} if rp_model is not None else None,
         # rationale predictor, actual probabilities
-        "comp_suff_prob": {"comprehensiveness": sum(comp_prob)/rtotal, "sufficiency": sum(suff_prob)/rtotal},
+        "comp_suff_prob": {"comprehensiveness": sum(comp_prob)/rtotal, "sufficiency": sum(suff_prob)/rtotal} if rp_model is not None else None,
         "faithfulness_judge": faithfulness_judge,
         "macro_iou": macro_iou,
         "micro_iou": micro_iou,
-        "accuracy": classification_report(y_true, y_pred, labels=[1,0], digits=4, output_dict=True, zero_division=0)["accuracy"],
+        "accuracy": classification_report(y_true, y_pred, labels=[1,0], digits=4, output_dict=True, zero_division=0)["accuracy"] if rp_model is not None else None,
         "accuracy_attention_predictor": float(np.mean([pred == label for pred, label in zip(y_pred_bb, y_true)]))
     }
 
@@ -921,10 +1024,11 @@ def evaluate(
     print("Selection:")
     for key, value in {**diagnostics["selection"], **diagnostics["truncation"]}.items():
         print(f"{key}: {value:.4f}")
-    print(f"Comprehensiveness: {sum(comp)/rtotal:.4f}")
-    print(f"Sufficiency: {sum(suff)/rtotal:.4f}")
-    print(f"Comprehensiveness (probabilities): {sum(comp_prob)/rtotal:.4f}")
-    print(f"Sufficiency (probabilities): {sum(suff_prob)/rtotal:.4f}")
+    if rp_model is not None:
+        print(f"Comprehensiveness: {sum(comp)/rtotal:.4f}")
+        print(f"Sufficiency: {sum(suff)/rtotal:.4f}")
+        print(f"Comprehensiveness (probabilities): {sum(comp_prob)/rtotal:.4f}")
+        print(f"Sufficiency (probabilities): {sum(suff_prob)/rtotal:.4f}")
     if faithfulness_judge is not None:
         print("Faithfulness (independent full-text classifier):")
         for key, value in faithfulness_judge.items():
@@ -933,8 +1037,9 @@ def evaluate(
         for sparsity, point in faithfulness_judge["curve"].items():
             print(f"Top {sparsity:.0%} Comprehensiveness: {point['comprehensiveness']:.4f} Sufficiency: {point['sufficiency']:.4f}")
     print(f"Attention Predictor Accuracy: {results['accuracy_attention_predictor']:.4f}")
-    print('Classification Report:')
-    print(classification_report(y_true, y_pred, labels=[1,0], digits=4, zero_division=0))
+    if rp_model is not None:
+        print('Classification Report:')
+        print(classification_report(y_true, y_pred, labels=[1,0], digits=4, zero_division=0))
 
 
 def save_results(results, result_path):

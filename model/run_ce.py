@@ -13,8 +13,8 @@ from termcolor import colored
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer, logging
 
-from models import (BlackBoxPredictor, RationaleExtractor,
-                    RationaleExtractorFactory, RationalePredictor)
+from models import (BlackBoxPredictor, RationaleExtractor, RationaleExtractorFactory,
+                    RationalePredictor, generator_parameters)
 from models_ce import (PairwiseSentenceGenerator, RationaleExtractor, RationaleExtractorFactory,
                        RationaleSelectorFactory, TopkSentenceSelector)
 from datasets_ce import DataLoaderFactory
@@ -79,6 +79,8 @@ def parse_args():
     parser.add_argument('--validations_per_epoch', type = int, default = 2)
     # Evaluate with k sentences picked uniformly at random (random-selection control)
     parser.add_argument('--random_selection', action = "store_true")
+    # Save the score of every test sentence (its mean attention) to attention.npz
+    parser.add_argument('--save_attention', action = "store_true")
     # Stop training after this many hours and evaluate the best checkpoint so far
     parser.add_argument('--time_limit_hours', type = float, default = None)
     # Pause training at this time (Unix seconds): save everything to
@@ -241,7 +243,8 @@ def main(args):
             result_path = args.save_path,
             random_selection = args.random_selection,
             document_attention = args.document_attention,
-            sep_token_id = tokenizer.sep_token_id
+            sep_token_id = tokenizer.sep_token_id,
+            save_attention = args.save_attention
         )
         # the run is finished: the resume state (about 2.6 GB) is no longer needed
         if os.path.exists(os.path.join(checkpoint_dir, RESUME_FILE)) and os.path.exists(os.path.join(args.save_path, "results.json")):
@@ -523,7 +526,8 @@ def evaluate(
     result_path,
     random_selection = False,
     document_attention = False,
-    sep_token_id = None
+    sep_token_id = None,
+    save_attention = False
     ):
 
     if checkpoint_dir is not None:
@@ -551,6 +555,7 @@ def evaluate(
     comp_prob = []
     suff_prob = []
     per_example = {"label": [], "pred": [], "tp": [], "fp": [], "fn": [], "num_selected": [], "num_gold": []}
+    sentence_dump = {"attention": [], "gold": []}
 
     bb_model.eval()
     rp_model.eval()
@@ -566,6 +571,13 @@ def evaluate(
             else:
                 hard_mask = rationale_selector(batch, token_att)
                 selected_sentences = sentence_selector.get_selected_sentences(batch, token_att)
+            if save_attention:
+                num_sents = sentence_selector.get_num_sentences(batch.sentence_mask)
+                for i, rat_sents in enumerate(batch.rationale_ranges):
+                    # a sentence cut off by max_length has the score -inf
+                    _, _, scores, _ = sentence_selector.get_sentence_scores(batch, token_att, num_sents, i)
+                    sentence_dump["attention"].append(scores.float().numpy())
+                    sentence_dump["gold"].append(np.isin(np.arange(len(scores)), list(rat_sents)))
             # apply mask and recover rationale
             rationale, remainder, replace_ratio = rationale_extractor(batch, hard_mask)
             rratio += replace_ratio
@@ -640,6 +652,10 @@ def evaluate(
     save_results(results, result_path)
     with open(os.path.join(result_path, "per_example.json"), "w") as f:
         json.dump(per_example, f)
+    if save_attention:
+        # documents have different numbers of sentences, so arrays are stored flat, as in run_words.py
+        np.savez_compressed(os.path.join(result_path, "attention.npz"), lengths = np.array([len(scores) for scores in sentence_dump["attention"]]),
+                            **{key: np.concatenate(values) for key, values in sentence_dump.items()})
 
     print("Rationales:")
     print(f"Sentence-level Micro-Averaged Precision: {tp/(tp + fp):.4f} Recall: {tp/(tp + fn):.4f} F1: {tp/(tp + ((fp + fn)/2)):.4f}")
@@ -713,16 +729,6 @@ def query_logprobs(poe, split, batch, device):
         return None
     probs = [poe[split][" ".join(query)] for query in batch.examples.queries]
     return torch.tensor(probs, dtype = torch.float, device = device).clamp_min(1e-6).log()
-
-
-def generator_parameters(bb_model, lr, head_lr = None):
-    # one learning rate for the whole generator, or a separate one for its two linear layers
-    if head_lr is None:
-        return bb_model.parameters()
-    heads = list(bb_model.token_predictor.parameters()) + list(bb_model.predictor.parameters())
-    in_heads = {id(param) for param in heads}
-    rest = [param for param in bb_model.parameters() if id(param) not in in_heads]
-    return [{"params": rest, "lr": lr}, {"params": heads, "lr": head_lr}]
 
 
 def get_num_params(model):

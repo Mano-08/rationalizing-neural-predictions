@@ -45,6 +45,16 @@ def load_script(name, *path):
     return module
 
 
+@pytest.fixture(autouse = True)
+def load_in_this_process(monkeypatch):
+    # macOS starts a new Python process for every data loader worker, which takes seconds each time
+    import datasets_ce
+    import movies
+    for module in (datasets_ce, movies):
+        monkeypatch.setattr(module, "DataLoader",
+                            lambda loader = module.DataLoader, **options: loader(**{**options, "num_workers": 0}))
+
+
 @pytest.fixture(scope = "session")
 def model_path(tmp_path_factory):
     # tiny randomly initialized BERT with a masked language modeling head

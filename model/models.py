@@ -17,9 +17,34 @@ def js_div(P, Q):
     return (kl_div(P, M) + kl_div(Q, M))/2
 
 
+def classification_loss(probabilities, labels, standard = False):
+    # The released code passes the probabilities of its predictors to
+    # F.cross_entropy, which expects logits and applies the softmax once more.
+    # With p for the right one of two classes, the loss is log(1 + exp(1 - 2p))
+    # instead of -log(p) (standard = True). It is never above 1.32, and its
+    # gradient vanishes not only for confident right answers but also for
+    # confident mistakes.
+    if standard:
+        return F.nll_loss(probabilities.clamp_min(torch.finfo(probabilities.dtype).tiny).log(), labels)
+    return F.cross_entropy(probabilities, labels)
+
+
+def standard_objective(own, other, labels, proximity):
+    # The objective as published: the cross-entropy of a predictor plus proximity
+    # times the Jensen-Shannon divergence to the other one, averaged over the
+    # texts. The released code deviates in both terms: in the first as described
+    # above, and js_div exchanges the arguments of the KL divergences and sums
+    # over the batch.
+    tiny = torch.finfo(own.dtype).tiny
+    P, Q = own.clamp_min(tiny), other.clamp_min(tiny)
+    M = (P + Q)/2
+    kl_to_M = lambda X: (X * (X.log() - M.log())).sum(-1)
+    return classification_loss(own, labels, standard = True) + proximity * ((kl_to_M(P) + kl_to_M(Q))/2).mean()
+
+
 def poe_cross_entropy(att_pred, labels, query_logprobs = None):
-    # The cross-entropy of the attention-based predictor, applied to its
-    # probabilities as if they were logits, as in the released code. With
+    # The loss of the attention-based predictor as in the released code (see
+    # classification_loss), on its probabilities as if they were logits. With
     # query_logprobs (log-probabilities of a frozen query-only model), the loss
     # is that of the product of experts softmax(att_pred + log q): examples the
     # query alone already explains give the generator little gradient, those it
@@ -29,11 +54,37 @@ def poe_cross_entropy(att_pred, labels, query_logprobs = None):
     return F.cross_entropy(att_pred, labels)
 
 
+def generator_parameters(bb_model, lr, head_lr = None):
+    # one learning rate for the whole generator, or a separate one for its two linear layers
+    if head_lr is None:
+        return bb_model.parameters()
+    heads = list(bb_model.token_predictor.parameters()) + list(bb_model.predictor.parameters())
+    in_heads = {id(param) for param in heads}
+    rest = [param for param in bb_model.parameters() if id(param) not in in_heads]
+    return [{"params": rest, "lr": lr}, {"params": heads, "lr": head_lr}]
+
+
+def start_with_side(bb_model, side):
+    # Both linear layers of the generator read the same hidden states and hardly
+    # move during training, the encoder adapts to them. With the scorer pointing
+    # where the evidence for one class grows, attention goes to the tokens that
+    # speak for this class: a generator that looks for one class only. The norm
+    # and the bias of the scorer stay as they were.
+    scorer, classifier = bb_model.token_predictor[1], bb_model.predictor[1]
+    if classifier.weight.shape[0] != 2 or side not in (0, 1):
+        raise ValueError("a side is one of two classes, 0 or 1")
+    with torch.no_grad():
+        direction = classifier.weight[side] - classifier.weight[1 - side]
+        scorer.weight.copy_((direction * scorer.weight.norm() / direction.norm()).unsqueeze(0))
+
+
 class BlackBoxPredictor(nn.Module):
-    def __init__(self, num_labels:int, model:str, freeze_encoder:bool, num_layers:Optional[int] = None):
+    standard_loss = False   # see standard_objective
+
+    def __init__(self, num_labels:int, model:str, freeze_encoder:bool, num_layers:Optional[int] = None, revision:Optional[str] = None):
         super().__init__()
         self.num_labels = num_labels
-        self.encoder = AutoModel.from_pretrained(model)
+        self.encoder = AutoModel.from_pretrained(model, **({"revision": revision} if revision else {}))
         if num_layers is not None:
             # Keep the lower layers only. Every layer mixes more of the whole
             # text into each token, until the attention below can sit on any
@@ -52,6 +103,10 @@ class BlackBoxPredictor(nn.Module):
             nn.Linear(self.encoder.config.hidden_size, self.num_labels)
         )
 
+    def score(self, hidden_states):
+        # the logits of the attention, which rank the tokens for the rationale
+        return self.token_predictor(hidden_states).squeeze(-1)
+
     def forward(self, input_ids, token_type_ids, attention_mask, selectable = None, evidence_noise = None):
         # get contextualized embeddings from a transformer-based encoder
         outputs = self.encoder(
@@ -62,7 +117,7 @@ class BlackBoxPredictor(nn.Module):
         # get hidden states without the CLS token
         hidden_states_no_cls = outputs[0][:, 1:, :]
         # use token classification head to generate token logits
-        token_logits = self.token_predictor(hidden_states_no_cls).squeeze(-1)
+        token_logits = self.score(hidden_states_no_cls)
         # keep SEP and PAD tokens from receiving attention
         if selectable is not None:
             token_logits = token_logits.masked_fill(~selectable, float("-inf"))
@@ -89,10 +144,36 @@ class BlackBoxPredictor(nn.Module):
         return F.softmax(self.predictor(ctx_vec), -1), token_att
 
     def get_loss(self, att_pred, hard_pred, labels, proximity, query_logprobs = None):
+        if self.standard_loss:
+            return standard_objective(att_pred, hard_pred, labels, proximity)
         return poe_cross_entropy(att_pred, labels, query_logprobs) + proximity * js_div(att_pred, hard_pred)
 
 
+class StrengthPredictor(BlackBoxPredictor):
+    # A generator whose attention follows the strength of the evidence, whichever
+    # class it speaks for: a token is scored by the absolute value of what the
+    # classifier would say about it alone. A scorer with weights of its own can
+    # settle for the evidence of one class, and it is left to chance for which
+    # one (see start_with_side). The scores start at the usual scale: as if the
+    # classifier's direction had the length of a scorer at its random start.
+    def __init__(self, num_labels:int, model:str, freeze_encoder:bool, num_layers:Optional[int] = None, revision:Optional[str] = None):
+        super().__init__(num_labels, model, freeze_encoder, num_layers, revision)
+        if num_labels != 2:
+            raise ValueError("the strength of the evidence is defined for two classes")
+        self.register_buffer("scale", self.token_predictor[1].weight.detach().norm())
+        # the dropout stays, the scorer goes
+        self.token_predictor = self.token_predictor[:1]
+
+    def score(self, hidden_states):
+        classifier = self.predictor[1]
+        direction, bias = classifier.weight[1] - classifier.weight[0], classifier.bias[1] - classifier.bias[0]
+        verdicts = self.token_predictor(hidden_states) @ direction + bias
+        return verdicts.abs() * self.scale / direction.norm().detach()
+
+
 class RationalePredictor(nn.Module):
+    standard_loss = False   # see standard_objective
+
     def __init__(self, num_labels:int, model:str, freeze_encoder:bool):
         super().__init__()
         self.num_labels = num_labels
@@ -123,7 +204,9 @@ class RationalePredictor(nn.Module):
         return F.softmax(self.predictor(outputs[1]), -1)
 
     def get_loss(self, att_pred, hard_pred, labels, proximity):
-        return F.cross_entropy(hard_pred, labels) + proximity * js_div(att_pred, hard_pred)
+        if self.standard_loss:
+            return standard_objective(hard_pred, att_pred, labels, proximity)
+        return classification_loss(hard_pred, labels) + proximity * js_div(att_pred, hard_pred)
 
 
 class FullTextClassifier(nn.Module):

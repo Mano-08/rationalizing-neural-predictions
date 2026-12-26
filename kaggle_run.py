@@ -77,6 +77,8 @@
 # "hotel_cleanliness" (clean split) or "hotel_location_std" (split of the
 # literature) runs one aspect of Hotel Reviews in the same way (HOTEL settings);
 # run names start with the dataset (hotel_location_frozen_w5_e30_seed1).
+# Round 6: DATASET = "yelp" runs Yelp reviews, tested on the human marks of Yelp-HAT, in
+# the same way (YELP settings); run names start with yelp_ (yelp_a2r_seed1).
 # Round 5 (TO_RUN.md):
 #   MultiRC/FEVER: the generator of frozen_x with a public relevance model as its encoder
 #   rel_frozen  the encoder stays frozen, only the two linear layers are trained
@@ -86,10 +88,41 @@
 #   frozen_lr   frozen generator, its two linear layers trained at FROZEN_LR
 #   smoke_r5  each round-5 option on small subsets (minutes)
 #   probe     also ranks the sentences of rel_frozen runs by the model's own score ("relevance")
+# Round 6 (TO_RUN.md): generators trained alone, averaged over seeds (USR, HateXplain, Hotel)
+#   alone_mini, alone_bert  train AVERAGE_OVER generators, one per GPU at a time, without a
+#             rationale-based predictor: a small encoder (MiniLM) or BERT
+#   average_mini, average_bert  the rationale-based predictor on the average of these generators
+#   single_mini, single_bert  the same with one of them
+#   average_a2r, average_ni, average_ni_released  the same on the average of the generators of
+#             finished runs, seeds 1 to AVERAGE_OVER, from attached sessions
+#   student_mini  one small generator learns the mean attention of the AVERAGE_OVER small generators of this
+#             SEED, without labels, so that one model can take the place of their average
+#   student_ni_released, student_ni_released_mini  the same for the finished NI-released generators, with BERT
+#             or with the small encoder as the student
+#   student_sides_a2r, student_sides_all  one small generator learns the attention of the five plain A2R
+#             generators, or of all 21 fine-tuned ones of finished USR sessions, each weighted by its evidence for
+#             the class of the review (needs the sessions in the outputs as inputs, ATTACH)
+#   single_student_mini, single_student_ni_released, single_student_sides_a2r, single_student_sides_all  the
+#             rationale-based predictor on such a student
+#   smoke_r6  generators alone and averaged, and a student, on small subsets (minutes)
+#   a2r_ce, ni_ce  A2R and NI with the objective as published. The released code, and so all
+#             other runs, applies the softmax twice
+#   a2r_neg, a2r_pos  A2R whose start values make it look for the evidence of class 0 or 1
+#   a2r_abs   A2R whose attention follows the strength of the evidence, whichever class it speaks for
+#   smoke_loss  four of these five on small subsets (minutes)
+#   llm       a language model (Qwen3-8B, on both GPUs) points to the evidence in every test document, without
+#             any training: it rates the phrases of a review (USR) or names sentences (MultiRC, FEVER)
+#   smoke_llm  the same for 16 documents (minutes)
+#   attention  evaluates the finished runs of DATASET again, of this session and of attached ones,
+#             and saves the attention of their generators (no training), to average them over seeds
+#   inputs    lists the runs in the attached outputs (needs no GPU)
 # A stage name may end in @wN to use WINDOW = N for that stage only, e.g.
 #     STAGES = ["setup", ["released", "frozen@w5"], "probe", "pack"]
+# Stages that train one model (OWN_SEED_STAGES) may end in @sN to use SEED = N, so that two seeds run side by side:
+#     STAGES = ["setup", ["a2r_ce@s1", "a2r_ce@s2"], "probe", "pack"]
 
 import glob
+import importlib.util
 import json
 import os
 import shutil
@@ -110,7 +143,7 @@ EVIDENCE_P = 0.3       # noise level of frozen_en
 EXPOSURE = 0.9         # exposure the controller of frozen_closed holds
 TRUNCATION = "right"   # reviews longer than 512 tokens: "right" keeps the beginning, "left" keeps the end
 WINDOW = 1             # rank tokens by attention averaged over this many tokens (odd); 5 selects phrases
-DATASET = "usr"        # "usr" (USR Movie Review), "multirc", "fever", "hatexplain" or a key of HOTEL
+DATASET = "usr"        # "usr" (USR Movie Review), "multirc", "fever", "hatexplain", "yelp" or a key of HOTEL
 TIME_LIMIT_HOURS = 9.5 # stop training after this long and evaluate the best checkpoint, so that a run
                        # fits into a 12-hour Kaggle session (USR runs since round 2, MultiRC/FEVER always)
 # MultiRC/FEVER sessions that do not fit into one Kaggle session (added 2026-12-21): training pauses
@@ -122,6 +155,9 @@ TIME_LIMIT_HOURS = 9.5 # stop training after this long and evaluate the best che
 SESSION_HOURS = 11.5
 EVAL_RESERVE_HOURS = 1.5
 SESSION_START = time.time()
+# Outputs of earlier versions to attach, as "owner/notebook/versions/12": the same as Add Input, but
+# also for several versions of one notebook. The stage "inputs" lists what they contain
+ATTACH = []
 
 # Round 2 (2026-11-23), fixed before any run: DR sets the predictor's learning
 # rate to the selection rate times the generator's (Liu et al., 2023): 0.2 x 2e-5;
@@ -169,6 +205,26 @@ HOTEL_EPOCHS = 30
 # random selection; single tokens (FG for the frozen@w5 model); phrases (+PS for the others)
 HOTEL_PROBES = {"random": ["--selection_method", "random", "--mask_special_tokens"],
                 "w1": [], "w5": ["--selection_window", 5]}
+
+# Round 6 (2026-12-26), fixed before any run on Kaggle. Yelp reviews (Yelp polarity, Zhang et al.,
+# 2015) with the human marks of Yelp-HAT (Sen et al., 2020) for the test, prepared by
+# data_preprocessing/yelp/prepare_dataset.py. Checksums below; the marks come from one version
+# of the authors' repository. The settings are those of USR: 40,000 training reviews, selection
+# rate 0.2, at most 5 epochs, phrase window 5; probes as for Hotel Reviews.
+YELP_URL = "https://s3.amazonaws.com/fast-ai-nlp/yelp_review_polarity_csv.tgz"
+YELP_SHA256 = "528f22e286cad085948acbc3bea7e58188416546b0e364d0ae4ca0ce666abe35"
+HAT_URL = ("https://raw.githubusercontent.com/cansusen/Human-Attention-for-Text-Classification/"
+           "205c1552bc7be7ec48623d79d85d4c6fbfe62362/raw_data/{name}")
+HAT_SHA256 = {"ham_part1(50words).csv": "b41d671c0585dd17ed0f6a36b9a57a33b1ba594e97e9c037cfb554eff8c96ced",
+              "ham_part3.csv": "aa8ca3b2cd2ccbabdd863b2e4685b5183b692c698ac4a225aad089bb8a885bc8",
+              "ham_part4.csv": "3c38a783c7ce6114e1ece1ce6204a823c1424cef05113fbea043b3da87fd8ec4",
+              "ham_part5.csv": "14a2b16eeac859f60ae352b3e98a359ca2fa28354e6a91caaaca72b61e330365",
+              "ham_part6(100words).csv": "517d26c298a03a96391206674acacc7f955f92520dcbc40d219ebb93b65d013e",
+              "ham_part7.csv": "0e48f992c078a4344648542102058c03cf4d67fba8729a356cab7c0bf665d440",
+              "ham_part8(200words).csv": "81dd32010f7c331e100483537ec7a73514ed01361d0006966e2b0f62a23a7bce"}
+YELP_SPARSITY = 0.2
+YELP_EPOCHS = 5
+YELP_PROBES = HOTEL_PROBES
 # seed of the query-only model of every PoE run, so that all seeds share it
 QUERY_ONLY_SEED = 1
 
@@ -190,6 +246,29 @@ REL_HEAD_LR = 1e-3
 # posts, where both rates end at the same average once converged
 FROZEN_LR = 1e-3
 
+# Round 6 (2026-12-25), fixed before any run: generators trained alone and averaged over seeds
+# (model/averaging.py). Name -> encoder and its version on the Hugging Face Hub (None = BERT)
+GENERATORS = {"mini": ("nreimers/MiniLM-L6-H384-uncased", "3276f0fac9d818781d7a1327b3ff818fc4e643c0"), "bert": (None, None)}
+# Generators per averaged run. The run with SEED = S averages those trained with seeds
+# 5(S-1)+1, ..., 5S: runs with different seeds share no generator
+AVERAGE_OVER = 5
+# One generator instead of five: a student learns their mean attention (--imitate), without labels. Its
+# encoder learns like every other generator, its two new linear layers faster, for one epoch, as in the pilot
+STUDENT = ["--bb_head_lr", 1e-3, "--num_epochs", 1, "--valid_subset", 1000]
+# Most fine-tuned USR generators look for the evidence of one class only (model/sides.py). For every finished run
+# (seeds 1, 2, ...), the share of random selections that its predictor calls positive, on the test reviews (2026-12-26).
+# Students of these generators learn from every one of them where it looks, on this many training reviews
+RANDOM_POSITIVE = {
+    "a2r": [0.0090, 0.0140, 0.9970, 0.0040, 0.0000],
+    "ni": [0.0075, 0.0100, 0.4130, 0.6155, 0.6680],
+    "ni_released": [0.0840, 0.3405, 0.6575, 0.4325, 0.3985],
+    "dr": [0.0520, 0.9420, 0.0045],
+    "vicinal": [0.9970, 0.1940, 0.0075]
+}
+SIDES_SUBSET = 16000
+# A language model as generator (model/llm_select.py) and its version on the Hugging Face Hub
+LANGUAGE_MODEL = ("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218")
+
 # MultiRC/FEVER: noise level of Storek et al. (2023) for the dataset; epochs,
 # patience and one validation per epoch as in our USR runs (run_words.py)
 CE = {
@@ -210,10 +289,16 @@ DEVICES = None
 STATUS_EVERY = 300
 
 # stages that are one independent training run and may run in parallel
-PARALLEL_STAGES = ["ni", "released", "a2r", "exp", "cos", "closed", "full", "judge", "frozen", "frozen_ni", "frozen_en", "frozen_closed",
+# Stages that may have a seed of their own (stage@sN)
+OWN_SEED_STAGES = ["a2r", "ni", "released", "a2r_ce", "ni_ce", "a2r_neg", "a2r_pos", "a2r_abs"]
+PARALLEL_STAGES = ["ni", "released", "a2r", "a2r_ce", "ni_ce", "a2r_neg", "a2r_pos", "a2r_abs", "exp", "cos", "closed", "full", "judge", "frozen", "frozen_ni", "frozen_en", "frozen_closed",
                    "dr", "vicinal", "ni_coupled", "a2r_coupled", "frozen_x",
                    "a2r_dm", "ni_dm", "released_dm", "frozen_dm", "a2r_dm_poe", "frozen_dm_poe", "frozen_x_poe",
-                   "rel_frozen", "rel_tuned", "rel_untrained", "frozen_lr"]
+                   "rel_frozen", "rel_tuned", "rel_untrained", "frozen_lr",
+                   "alone_mini", "alone_bert", "average_mini", "average_bert", "single_mini", "single_bert",
+                   "average_a2r", "average_ni", "average_ni_released",
+                   "student_mini", "student_ni_released", "student_ni_released_mini", "single_student_mini", "single_student_ni_released",
+                   "student_sides_a2r", "student_sides_all", "single_student_sides_a2r", "single_student_sides_all"]
 
 # probe stage: name -> options of run_words.py --evaluate
 PROBES = {
@@ -231,11 +316,18 @@ _parallel = threading.local()
 # exit code of run_ce.py when it paused (PAUSED in run_ce.py), and the runs paused in this session
 CE_PAUSED = 75
 PAUSED_RUNS = []
+# generators that were not trained, because the session would have ended before they finish
+NOT_STARTED = []
+# attached outputs (ATTACH) -> their folder
+ATTACHED = {}
+# problems that do not stop the session, because Kaggle may not keep the output of a failed one;
+# printed at the end
+PROBLEMS = []
 
 
 def is_ce():
-    if DATASET not in ["usr", "hatexplain"] + list(CE) + list(HOTEL):
-        raise ValueError(f"Unknown DATASET {DATASET!r}: use 'usr', 'multirc', 'fever', 'hatexplain' or one of {', '.join(HOTEL)}")
+    if DATASET not in ["usr", "hatexplain", "yelp"] + list(CE) + list(HOTEL):
+        raise ValueError(f"Unknown DATASET {DATASET!r}: use 'usr', 'multirc', 'fever', 'hatexplain', 'yelp' or one of {', '.join(HOTEL)}")
     return DATASET in CE
 
 
@@ -247,15 +339,21 @@ def is_hotel():
     return not is_ce() and DATASET in HOTEL
 
 
+def is_yelp():
+    return not is_ce() and DATASET == "yelp"
+
+
 def is_prepared():
     # token-level datasets that setup downloads and prepares (all but USR)
-    return is_hx() or is_hotel()
+    return is_hx() or is_hotel() or is_yelp()
 
 
 def token_settings():
     # selection rate, epoch cap and probes of a prepared token-level dataset
     if is_hx():
         return {"sparsity": HX_SPARSITY, "epochs": HX_EPOCHS, "probes": HX_PROBES}
+    if is_yelp():
+        return {"sparsity": YELP_SPARSITY, "epochs": YELP_EPOCHS, "probes": YELP_PROBES}
     return {"sparsity": HOTEL_SPARSITY, "epochs": HOTEL_EPOCHS, "probes": HOTEL_PROBES}
 
 
@@ -286,13 +384,13 @@ def device_args():
 
 def common():
     if is_prepared():
-        # HateXplain and Hotel: no truncation (posts of at most 30 words, reviews of at
-        # most 300); special tokens are never attended to or selected
+        # HateXplain, Hotel and Yelp: no truncation (posts of at most 30 words, reviews of
+        # at most 300); special tokens are never attended to or selected
         settings = token_settings()
-        return ["--data_path", data_path(), "--batch_size", BATCH, "--seed", SEED, "--sparsity", settings["sparsity"],
+        return ["--data_path", data_path(), "--batch_size", BATCH, "--seed", current_seed(), "--sparsity", settings["sparsity"],
                 "--mask_special_tokens", "--num_epochs", settings["epochs"]] + device_args()
     truncation = ["--truncation_side", "left"] if TRUNCATION == "left" else []
-    return ["--data_path", data_path(), "--batch_size", BATCH, "--seed", SEED] + truncation + device_args()
+    return ["--data_path", data_path(), "--batch_size", BATCH, "--seed", current_seed()] + truncation + device_args()
 
 
 def window():
@@ -301,14 +399,27 @@ def window():
     return WINDOW if override is None else override
 
 
+def current_seed():
+    # SEED, unless the running stage has a seed of its own (stage@sN)
+    override = getattr(_parallel, "seed", None)
+    return SEED if override is None else override
+
+
 def split_stage(stage):
-    # "frozen@w5" -> ("frozen", 5); "frozen" -> ("frozen", None)
-    if "@w" in stage:
-        name, size = stage.split("@w")
-        if not size.isdigit() or int(size) % 2 == 0:
-            raise ValueError(f"Stage {stage!r}: the window after @w must be an odd number")
-        return name, int(size)
-    return stage, None
+    # "frozen@w5" -> ("frozen", 5, None); "a2r_ce@s2" -> ("a2r_ce", None, 2); "frozen" -> ("frozen", None, None)
+    name, *options = stage.split("@")
+    size, seed = None, None
+    for option in options:
+        kind, number = option[:1], int(option[1:]) if option[1:].isdigit() else 0
+        if kind == "w" and number % 2 == 1:
+            size = number
+        elif kind == "s" and number > 0 and name in OWN_SEED_STAGES:
+            seed = number
+        elif kind == "s" and number > 0:
+            raise ValueError(f"Stage {stage!r}: only these stages can have a seed of their own: {', '.join(OWN_SEED_STAGES)}")
+        else:
+            raise ValueError(f"Stage {stage!r}: after @ comes w and an odd number (the window) or s and a seed")
+    return name, size, seed
 
 
 def selection():
@@ -316,13 +427,14 @@ def selection():
     return ["--selection_window", window()] if window() > 1 else []
 
 
-def run_name(name):
+def run_name(name, seed = None, size = None):
+    seed, size = current_seed() if seed is None else seed, window() if size is None else size
     if is_ce():
-        return f"{DATASET}_{name}_seed{SEED}"
+        return f"{DATASET}_{name}_seed{seed}"
     if is_prepared():
         epochs = token_settings()["epochs"]
-        return f"{DATASET}_{name}" + (f"_w{window()}" if window() > 1 else "") + (f"_e{epochs}" if epochs != 5 else "") + f"_seed{SEED}"
-    return name + ("_tail" if TRUNCATION == "left" else "") + (f"_w{window()}" if window() > 1 else "") + f"_seed{SEED}"
+        return f"{DATASET}_{name}" + (f"_w{size}" if size > 1 else "") + (f"_e{epochs}" if epochs != 5 else "") + f"_seed{seed}"
+    return name + ("_tail" if TRUNCATION == "left" else "") + (f"_w{size}" if size > 1 else "") + f"_seed{seed}"
 
 
 def sh(*command, cwd = None, ok_codes = (0,)):
@@ -462,10 +574,50 @@ def stage_setup():
         hx_setup()
     if is_hotel():
         hotel_setup()
+    if is_yelp():
+        yelp_setup()
     # word statistics of the training split (USR's script works for any dataset in its format)
     if not os.path.exists(stats_path("train_replacement_probs.pkl")):
         sh(sys.executable, "generate_word_statistics.py", f"--data_path={data_path()}",
            cwd = os.path.join(REPO, "data_preprocessing", "usr_movie_review"))
+
+
+def checksum(path):
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def download(url, path, sha256):
+    # downloads a file unless it is there, and checks it
+    import urllib.request
+    if not os.path.exists(path):
+        print(f"Downloading {url}", flush = True)
+        urllib.request.urlretrieve(url, path + ".part")
+        os.replace(path + ".part", path)
+    found = checksum(path)
+    if found != sha256:
+        raise RuntimeError(f"{path} has checksum {found}, expected {sha256}: delete it and run setup again")
+
+
+def yelp_setup():
+    # Yelp: download the reviews and the human marks, check them, prepare the splits
+    if os.path.exists(os.path.join(data_path(), "test.jsonl")):
+        print(f"{DATASET} is ready in {data_path()}")
+        return
+    import urllib.parse
+    raw = os.path.join(DATA_DIR, "raw", "yelp")
+    marks = os.path.join(raw, "hat")
+    os.makedirs(marks, exist_ok = True)
+    archive = os.path.join(raw, "yelp.tgz")
+    download(YELP_URL, archive, YELP_SHA256)
+    for name, sha256 in HAT_SHA256.items():
+        download(HAT_URL.format(name = urllib.parse.quote(name)), os.path.join(marks, name), sha256)
+    sh(sys.executable, "prepare_dataset.py", "--yelp_path", archive, "--hat_path", marks, "--data_path", data_path(),
+       cwd = os.path.join(REPO, "data_preprocessing", "yelp"))
 
 
 def hotel_setup():
@@ -592,6 +744,37 @@ def stage_a2r():
     if is_ce():
         return ce_train_run("a2r")
     train_run("a2r")
+
+
+def stage_a2r_ce():
+    # A2R with the objective as published. The released code applies the softmax twice, among others
+    not_for_ce("a2r_ce")
+    train_run("a2r_ce", "--standard_loss")
+
+
+def stage_ni_ce():
+    # NI with the objective as published
+    not_for_ce("ni_ce")
+    need(stats_path("train_replacement_probs.pkl"), "setup")
+    train_run("ni_ce", "--inject_noise", "--noise_p", P, "--standard_loss")
+
+
+def stage_a2r_neg():
+    # A2R whose scorer starts in the direction of the evidence for class 0: made to look for criticism
+    not_for_ce("a2r_neg")
+    train_run("a2r_neg", "--start_side", 0)
+
+
+def stage_a2r_pos():
+    # the same for class 1: made to look for praise
+    not_for_ce("a2r_pos")
+    train_run("a2r_pos", "--start_side", 1)
+
+
+def stage_a2r_abs():
+    # A2R whose attention follows the strength of the evidence, whichever class it speaks for
+    not_for_ce("a2r_abs")
+    train_run("a2r_abs", "--strength_attention")
 
 
 def stage_exp():
@@ -765,6 +948,249 @@ def stage_frozen_lr():
     train_run("frozen_lr", "--freeze_encoder_bb", "--bb_lr", FROZEN_LR)
 
 
+# Round 6: generators trained alone, averaged over seeds
+def generator_options(encoder):
+    model, revision = GENERATORS[encoder]
+    return ["--generator_model", model, "--generator_revision", revision] if model else []
+
+
+def generator_seeds():
+    return list(range(AVERAGE_OVER*(SEED - 1) + 1, AVERAGE_OVER*SEED + 1))
+
+
+def find_generators():
+    # generators trained alone, of this session and of attached ones
+    found = {}
+    for path in (sorted(glob.glob(os.path.join(OUT, "*", "checkpoints", "bb_model.pt")))
+                 + sorted(glob.glob(os.path.join(INPUTS, "**", "checkpoints", "bb_model.pt"), recursive = True))):
+        run_path = os.path.dirname(os.path.dirname(path))
+        if not os.path.exists(os.path.join(run_path, "checkpoints", "rp_model.pt")) and os.path.exists(os.path.join(run_path, "results.json")):
+            found.setdefault(os.path.basename(run_path), run_path)
+    return found
+
+
+def alone(encoder):
+    not_for_ce(f"alone_{encoder}")
+    # the window plays no role in training a generator; its attention is saved for every window
+    todo = {run_name(f"alone_{encoder}", seed, 1): seed for seed in generator_seeds()}
+    for name in sorted(set(todo) & set(find_generators())):
+        print(f"== {name} is finished, skipping")
+        del todo[name]
+    options = lambda name, seed: ["--train", "--evaluate", *common(), "--seed", seed, "--generator_only", "--save_attention",
+                                  *generator_options(encoder), "--time_limit_hours", TIME_LIMIT_HOURS, "--save_path", os.path.join(OUT, name)]
+    errors, not_started = on_all_gpus([(name, lambda name = name, seed = seed: python("run_words.py", *options(name, seed))) for name, seed in todo.items()],
+                                      f"alone_{encoder}", within_session = True)
+    NOT_STARTED.extend(not_started)
+    if errors:
+        raise RuntimeError(f"Failed: {', '.join(errors)}")
+
+
+def has_to_wait(stage, runs):
+    # for generators that this session has no time for
+    late = sorted(set(runs) & set(NOT_STARTED))
+    if late:
+        print(f"== {stage} has to wait for {', '.join(late)}")
+    return len(late) > 0
+
+
+def average(encoder, name, seeds):
+    not_for_ce(f"{name}_{encoder}")
+    runs = [run_name(f"alone_{encoder}", seed, 1) for seed in seeds]
+    if has_to_wait(f"{name}_{encoder}", runs):
+        return
+    train_run(f"{name}_{encoder}", "--generators", *locate([os.path.join(OUT, run) for run in runs]), "--save_attention")
+
+
+def finished_generators(name, num_seeds = AVERAGE_OVER):
+    # the fine-tuned generators of finished runs, which were trained with their own predictors
+    finished = {run: path for run, path in runs_of_dataset().items() if os.path.exists(os.path.join(path, "results.json"))}
+    wanted = [run_name(name, seed, 1) for seed in range(1, num_seeds + 1)]
+    missing = [run for run in wanted if run not in finished]
+    if missing:
+        raise RuntimeError(f"Missing runs: {', '.join(missing)}. Attach the outputs of the sessions that trained them (ATTACH or Add Input)")
+    return [finished[run] for run in wanted]
+
+
+def average_finished(name):
+    not_for_ce(f"average_{name}")
+    train_run(f"average_{name}", "--generators", *finished_generators(name), "--save_attention")
+
+
+def student(name, encoder, teachers, *options):
+    # one generator that learns the mean attention of its teachers, a list of runs; SEED is its own seed
+    run = run_name(f"student_{name}", SEED, 1)
+    if run in find_generators():
+        print(f"== {run} is finished, skipping")
+        return
+    print(f"== {run}")
+    python("run_words.py", "--train", "--evaluate", *common(), "--generator_only", "--save_attention", *generator_options(encoder), *STUDENT,
+           *options, "--time_limit_hours", TIME_LIMIT_HOURS, "--save_path", os.path.join(OUT, run), "--imitate", *teachers)
+
+
+def single_student(name):
+    # the rationale-based predictor on the selections of a student
+    not_for_ce(f"single_student_{name}")
+    run = run_name(f"student_{name}", SEED, 1)
+    if has_to_wait(f"single_student_{name}", [run]):
+        return
+    train_run(f"single_student_{name}", "--generators", *locate([os.path.join(OUT, run)]), "--save_attention")
+
+
+def stage_alone_mini():
+    alone("mini")
+
+
+def stage_alone_bert():
+    alone("bert")
+
+
+def stage_average_mini():
+    average("mini", "average", generator_seeds())
+
+
+def stage_average_bert():
+    average("bert", "average", generator_seeds())
+
+
+def stage_single_mini():
+    average("mini", "single", generator_seeds()[:1])
+
+
+def stage_single_bert():
+    average("bert", "single", generator_seeds()[:1])
+
+
+def stage_student_mini():
+    # of the small generators trained alone that belong to this SEED
+    not_for_ce("student_mini")
+    runs = [run_name("alone_mini", seed, 1) for seed in generator_seeds()]
+    if has_to_wait("student_mini", runs):
+        NOT_STARTED.append(run_name("student_mini", SEED, 1))
+        return
+    student("mini", "mini", locate([os.path.join(OUT, run) for run in runs]))
+
+
+def stage_student_ni_released():
+    not_for_ce("student_ni_released")
+    student("ni_released", "bert", finished_generators("ni_released"))
+
+
+def stage_student_ni_released_mini():
+    not_for_ce("student_ni_released_mini")
+    student("ni_released_mini", "mini", finished_generators("ni_released"))
+
+
+def student_sides(name, methods):
+    if DATASET != "usr" or TRUNCATION != "left":
+        raise RuntimeError(f"student_{name} learns from the finished generators of USR with TRUNCATION = 'left'")
+    teachers = [path for method in methods for path in finished_generators(method, len(RANDOM_POSITIVE[method]))]
+    student(name, "mini", teachers, "--train_subset", SIDES_SUBSET, "--teacher_random_positive", *[share for method in methods for share in RANDOM_POSITIVE[method]])
+
+
+def stage_student_sides_a2r():
+    student_sides("sides_a2r", ["a2r"])
+
+
+def stage_student_sides_all():
+    student_sides("sides_all", list(RANDOM_POSITIVE))
+
+
+def stage_single_student_sides_a2r():
+    single_student("sides_a2r")
+
+
+def stage_single_student_sides_all():
+    single_student("sides_all")
+
+
+def stage_single_student_mini():
+    single_student("mini")
+
+
+def stage_single_student_ni_released():
+    single_student("ni_released")
+
+
+def stage_average_a2r():
+    average_finished("a2r")
+
+
+def stage_average_ni():
+    average_finished("ni")
+
+
+def stage_average_ni_released():
+    average_finished("ni_released")
+
+
+# A language model points to the evidence, without training
+def language_model(path, *options):
+    if is_prepared():
+        raise RuntimeError("The stages 'llm' and 'smoke_llm' are for USR, MultiRC and FEVER")
+    need(os.path.join(data_path(), "test.jsonl"), "setup")
+    if len(get_devices()) < 2:
+        raise RuntimeError("The language model needs two GPUs: choose the accelerator GPU T4 x2")
+    # splits the model over the GPUs
+    if importlib.util.find_spec("accelerate") is None:
+        sh(sys.executable, "-m", "pip", "install", "-q", "accelerate")
+    model, revision = LANGUAGE_MODEL
+    python("llm_select.py", "--task", DATASET if is_ce() else "reviews", "--data_path", data_path(), "--model", model, "--revision", revision,
+           *(["--truncation_side", "left"] if not is_ce() and TRUNCATION == "left" else []), "--save_path", path, *options)
+
+
+def stage_llm():
+    # writes one folder per answer, ..._seed1 to ..._seed5 and ..._best
+    path = os.path.join(OUT, run_name("llm", 1, 1)[:-len("_seed1")])
+    if os.path.exists(os.path.join(f"{path}_best", "answers.json")):
+        print(f"== {path} is finished, skipping")
+        return
+    language_model(path)
+
+
+def stage_smoke_llm():
+    language_model(os.path.join(OUT, f"smoke_{DATASET}_llm"), "--test_subset", 16, "--samples", 2)
+
+
+def stage_inputs():
+    # the runs in the attached outputs, and whether their models are still there
+    usable = set({**find_generators(), **find_runs()}.values())
+    folders = sorted({os.path.dirname(path) for name in ("results.json", "config.json")
+                      for path in glob.glob(os.path.join(INPUTS, "**", "runs", "*", name), recursive = True)} | {path for path in usable if not path.startswith(OUT)})
+    print(f"{len(folders)} runs under {INPUTS}, {sum(path in usable for path in folders)} of them with their models")
+    for path in folders:
+        state = ("usable" if os.path.exists(os.path.join(path, "results.json")) else "not finished") if path in usable else "NO MODELS"
+        print(f"{os.path.basename(path):45s} {state:12s} {path}")
+
+
+def stage_smoke_r6():
+    # two generators alone, their average and their student on small subsets for one epoch (minutes)
+    not_for_ce("smoke_r6")
+    need(stats_path("train_replacement_probs.pkl"), "setup")
+    subsets = ["--train_subset", 400, "--valid_subset", 100, "--test_subset", 100, "--num_epochs", 1]
+    paths = [os.path.join(OUT, f"smoke_{DATASET}_alone_{encoder}") for encoder in GENERATORS]
+    for encoder, path in zip(GENERATORS, paths):
+        print(f"== smoke alone_{encoder}", flush = True)
+        python("run_words.py", "--train", "--evaluate", *common(), *subsets, "--generator_only", "--save_attention", *generator_options(encoder), "--save_path", path)
+    print("== smoke average", flush = True)
+    python("run_words.py", "--train", "--evaluate", *common(), *subsets, "--generators", *paths, "--save_attention", "--selection_window", 3,
+           "--save_path", os.path.join(OUT, f"smoke_{DATASET}_average"))
+    print("== smoke student", flush = True)
+    python("run_words.py", "--train", "--evaluate", *common(), *STUDENT, *subsets, "--generator_only", "--save_attention", *generator_options("mini"),
+           "--save_path", os.path.join(OUT, f"smoke_{DATASET}_student"), "--imitate", *paths)
+
+
+def stage_smoke_loss():
+    # A2R and NI with the objective as published, and A2R with the other options of 2026-12-26, on small subsets for one epoch
+    # (minutes); "smoke" runs are ignored by probe and pack
+    not_for_ce("smoke_loss")
+    need(stats_path("train_replacement_probs.pkl"), "setup")
+    subsets = ["--train_subset", 400, "--valid_subset", 100, "--test_subset", 100, "--num_epochs", 1]
+    for name, options in [("a2r_ce", ["--standard_loss"]), ("ni_ce", ["--inject_noise", "--noise_p", P, "--standard_loss"]),
+                          ("a2r_neg", ["--start_side", 0]), ("a2r_abs", ["--strength_attention"])]:
+        print(f"== smoke {name}", flush = True)
+        python("run_words.py", "--train", "--evaluate", *common(), *subsets, *options, "--save_path", os.path.join(OUT, f"smoke_{DATASET}_{name}"))
+
+
 def stage_smoke_r5():
     # each round-5 option on small subsets for one epoch (minutes); "smoke"
     # runs are ignored by probe and pack
@@ -839,21 +1265,37 @@ def training_options(run_path):
             options += [f"--{key}", config[key]]
     if config.get("mask_special_tokens"):
         options.append("--mask_special_tokens")
+    if config.get("strength_attention"):
+        options.append("--strength_attention")
+    if config.get("generators"):
+        options += ["--generators", *locate(config["generators"])]
     return options
+
+
+def locate(generators):
+    # the generators of a finished run; their paths differ if they come from an attached session
+    found = find_generators()
+    missing = [os.path.basename(path) for path in generators if not os.path.exists(path) and os.path.basename(path) not in found]
+    if missing:
+        raise RuntimeError(f"Missing generators: {', '.join(missing)}. Train them first (stage alone_..., same SEED), or attach "
+                           "the output of the session that trained them with Add Input")
+    return [path if os.path.exists(path) else found[os.path.basename(path)] for path in generators]
 
 
 def find_runs():
     # trained runs of this session and of earlier sessions attached as input
     runs = {}
-    here = sorted(glob.glob(os.path.join(OUT, "*", "checkpoints", "bb_model.pt")))
-    attached = sorted(glob.glob(os.path.join(INPUTS, "**", "checkpoints", "bb_model.pt"), recursive = True))
-    for bb_path in here + attached:
-        run_path = os.path.dirname(os.path.dirname(bb_path))
+    here = sorted(glob.glob(os.path.join(OUT, "*", "checkpoints", "rp_model.pt")))
+    attached = sorted(glob.glob(os.path.join(INPUTS, "**", "checkpoints", "rp_model.pt"), recursive = True))
+    for rp_path in here + attached:
+        run_path = os.path.dirname(os.path.dirname(rp_path))
         name = os.path.basename(run_path)
         if "__" in name:
             # a probe of an attached session (<run>__<probe>, with a link to the run's checkpoints), not a run
             continue
-        if os.path.exists(os.path.join(run_path, "checkpoints", "rp_model.pt")) and "control_random" not in name and "smoke" not in name:
+        # a run on averaged generators has no generator of its own
+        complete = os.path.exists(os.path.join(run_path, "checkpoints", "bb_model.pt")) or "--generators" in training_options(run_path)
+        if complete and "control_random" not in name and "smoke" not in name:
             runs.setdefault(name, run_path)
     return runs
 
@@ -990,58 +1432,116 @@ def ce_probe():
         print(f"{row[0]:45s} " + " ".join(f"{value:5.1f}" for value in row[1:]))
 
 
-def stage_probe():
-    if is_ce():
-        return ce_probe()
-    if is_prepared():
-        runs = {name: path for name, path in find_runs().items() if of_dataset(name)}
-        probes = token_settings()["probes"]
-    else:
-        runs = {name: path for name, path in find_runs().items() if not name.startswith(tuple(f"{dataset}_" for dataset in list(CE) + ["hatexplain"] + list(HOTEL)))}
-        probes = {probe: options for probe, options in PROBES.items() if USR_PROBES is None or probe in USR_PROBES}
-    if len(runs) == 0:
-        raise RuntimeError(f"No trained runs in {OUT} or under {INPUTS}. Attach the output of an earlier session with Add Input")
-    print(f"Runs: {', '.join(sorted(runs))}")
-    jobs = []
-    for name, run_path in sorted(runs.items()):
-        for probe, options in probes.items():
-            target = os.path.join(OUT, "probe", f"{name}__{probe}")
-            if os.path.exists(os.path.join(target, "results.json")):
-                continue
-            jobs.append((name, run_path, probe, options, target))
+def on_all_gpus(jobs, log_name, within_session = False):
+    # runs jobs, (name, function) each, one per GPU at a time, or on the GPU of this thread if it
+    # belongs to a parallel run. Returns the names of those that failed and, if within_session, of
+    # those that were not started because the session would probably end before they finish
+    jobs, errors, longest, lock = list(jobs), [], [0], threading.Lock()
+    devices = [_parallel.device] if getattr(_parallel, "device", None) else get_devices() or [None]
+    outer_log, window_size = getattr(_parallel, "log", None), getattr(_parallel, "window", None)
     os.makedirs(os.path.join(OUT, "logs"), exist_ok = True)
-    errors = []
-    lock = threading.Lock()
 
     def work(device):
-        _parallel.device = device
-        with open(os.path.join(OUT, "logs", f"probe_{device or 'default'}.log".replace(":", "")), "a") as log:
+        _parallel.device, _parallel.window = device, window_size
+        with open(os.path.join(OUT, "logs", f"{log_name}_{device or 'default'}.log".replace(":", "")), "a") as log:
             _parallel.log = log
             while True:
                 with lock:
                     if len(jobs) == 0:
                         return
-                    name, run_path, probe, options, target = jobs.pop(0)
+                    if within_session and time.time() - SESSION_START + 1.1*longest[0] > (SESSION_HOURS - EVAL_RESERVE_HOURS)*3600:
+                        return
+                    name, job = jobs.pop(0)
+                start = time.time()
                 try:
-                    os.makedirs(target, exist_ok = True)
-                    # the models stay where they are
-                    link = os.path.join(target, "checkpoints")
-                    if not os.path.lexists(link):
-                        os.symlink(os.path.join(run_path, "checkpoints"), link)
-                    python("run_words.py", "--evaluate", "--data_path", data_path(), "--batch_size", BATCH, "--seed", SEED,
-                           *device_args(), *training_options(run_path), "--save_path", target, *options)
-                    print(f"== {name}__{probe} done", flush = True)
+                    job()
+                    state = "done"
                 except Exception as error:
-                    errors.append(f"{name}__{probe}")
-                    print(f"== {name}__{probe} FAILED: {error}", flush = True)
+                    errors.append(name)
+                    state = f"FAILED: {error}"
+                longest[0] = max(longest[0], time.time() - start)
+                print(f"== {name} {state} ({(time.time() - start)/60:.0f} min)", file = outer_log or sys.stdout, flush = True)
 
-    total = len(jobs)
-    print(f"{total} evaluations to run")
-    threads = [threading.Thread(target = work, args = (device,)) for device in (get_devices() or [None])]
+    print(f"{len(jobs)} jobs on {len(devices)} device(s)", file = outer_log or sys.stdout, flush = True)
+    threads = [threading.Thread(target = work, args = (device,)) for device in devices]
     for thread in threads:
         thread.start()
+        # do not download a pretrained model twice at the same moment
+        if within_session and len(threads) > 1:
+            thread.join(timeout = 20)
     for thread in threads:
         thread.join()
+    return errors, [name for name, _ in jobs]
+
+
+def evaluate_all(jobs, evaluate):
+    # evaluations of finished runs, (run, its folder, setting, options) each, spread over all GPUs;
+    # evaluate(folder of the run, folder of the results, options) runs one of them
+    def job(name, run_path, setting, options):
+        target = os.path.join(OUT, "probe", f"{name}__{setting}")
+        os.makedirs(target, exist_ok = True)
+        # the models stay where they are
+        link = os.path.join(target, "checkpoints")
+        if not os.path.lexists(link):
+            os.symlink(os.path.join(run_path, "checkpoints"), link)
+        evaluate(run_path, target, options)
+
+    todo = [entry for entry in jobs if not os.path.exists(os.path.join(OUT, "probe", f"{entry[0]}__{entry[2]}", "results.json"))]
+    return on_all_gpus([(f"{entry[0]}__{entry[2]}", lambda entry = entry: job(*entry)) for entry in todo], "probe")[0]
+
+
+def evaluate_words(run_path, target, options):
+    python("run_words.py", "--evaluate", "--data_path", data_path(), "--batch_size", BATCH, "--seed", SEED,
+           *device_args(), *training_options(run_path), "--save_path", target, *options)
+
+
+def runs_of_dataset():
+    others = tuple(f"{dataset}_" for dataset in list(CE) + ["hatexplain", "yelp"] + list(HOTEL))
+    return {name: path for name, path in find_runs().items() if (of_dataset(name) if is_ce() or is_prepared() else not name.startswith(others))}
+
+
+def stage_attention():
+    # saves the attention of finished runs without training anything. Each of them should
+    # reproduce the F1 of its original evaluation; those that do not are reported at the end
+    if is_ce():
+        evaluate = lambda run_path, target, options: python("run_ce.py", "--evaluate", *ce_common(), *ce_generator_options(run_path), "--save_path", target, *options)
+    elif is_prepared():
+        evaluate = evaluate_words
+    else:
+        raise RuntimeError("Stage 'attention' is for MultiRC, FEVER, HateXplain, Hotel and Yelp; the USR probes save the attention")
+    runs = {name: path for name, path in runs_of_dataset().items() if os.path.exists(os.path.join(path, "results.json"))}
+    if len(runs) == 0:
+        raise RuntimeError(f"No finished {DATASET} runs in {OUT} or under {INPUTS}. Attach the output of earlier sessions with Add Input")
+    print(f"{len(runs)} runs: {', '.join(sorted(runs))}")
+    failed = evaluate_all([(name, path, "attention", ["--save_attention"]) for name, path in sorted(runs.items())], evaluate)
+    PROBLEMS.extend(f"{name} failed, see runs/logs" for name in failed)
+    print(f"{'run':45s} {'F1':>5s} {'again':>5s}")
+    for name, path in sorted(runs.items()):
+        scores = []
+        for folder in (path, os.path.join(OUT, "probe", f"{name}__attention")):
+            if os.path.exists(os.path.join(folder, "results.json")):
+                with open(os.path.join(folder, "results.json")) as f:
+                    scores.append(100*json.load(f)["rationales"]["micro"]["F1"])
+        differs = len(scores) == 2 and abs(scores[0] - scores[1]) > 0.1
+        if differs:
+            PROBLEMS.append(f"{name} does not reproduce its F1: {scores[0]:.1f} before, {scores[1]:.1f} now")
+        print(f"{name:45s} " + " ".join(f"{score:5.1f}" for score in scores) + ("  DIFFERENT" if differs else ""))
+
+
+def stage_probe():
+    if is_ce():
+        return ce_probe()
+    if is_prepared():
+        probes = token_settings()["probes"]
+    else:
+        probes = {probe: options for probe, options in PROBES.items() if USR_PROBES is None or probe in USR_PROBES}
+    runs = runs_of_dataset()
+    if len(runs) == 0:
+        raise RuntimeError(f"No trained runs in {OUT} or under {INPUTS}. Attach the output of an earlier session with Add Input")
+    # attached runs only if this session has none of its own: they may be there to be averaged
+    runs = {name: path for name, path in runs.items() if path.startswith(OUT)} or runs
+    print(f"Runs: {', '.join(sorted(runs))}")
+    errors = evaluate_all([(name, run_path, probe, options) for name, run_path in sorted(runs.items()) for probe, options in probes.items()], evaluate_words)
     probe_table()
     if errors:
         raise RuntimeError(f"Failed: {', '.join(errors)}")
@@ -1053,6 +1553,9 @@ def stage_table():
     groups = {}
     for result_path in sorted(glob.glob(os.path.join(OUT, "*_seed*", "results.json"))):
         name = os.path.basename(os.path.dirname(result_path))
+        if "alone_" in name:
+            # no rationale-based predictor, so no accuracy
+            continue
         groups.setdefault(name[:name.rindex("_seed")], os.path.join(OUT, name[:name.rindex("_seed")] + "_seed*"))
     if len(groups) == 0:
         raise RuntimeError(f"No finished runs in {OUT}")
@@ -1064,7 +1567,7 @@ def stage_table():
 def stage_pack():
     archive_path = os.path.join(os.path.dirname(OUT), "results.tar.gz")
     with tarfile.open(archive_path, "w:gz") as archive:
-        for name in ["results.json", "per_example.json", "config.json", "metrics.json", "attention.npz"]:
+        for name in ["results.json", "per_example.json", "config.json", "metrics.json", "attention.npz", "answers.json", "ratings.npz"]:
             for path in sorted(glob.glob(os.path.join(OUT, "**", name), recursive = True)):
                 archive.add(path, arcname = os.path.relpath(path, OUT))
     print(f"Results saved to ==> {archive_path}")
@@ -1101,7 +1604,7 @@ def run_parallel(*stages):
 
     def work(stage, device, log_path):
         _parallel.device = device
-        name, _parallel.window = split_stage(stage)
+        name, _parallel.window, _parallel.seed = split_stage(stage)
         with open(log_path, "a") as log:
             _parallel.log = log
             try:
@@ -1112,7 +1615,7 @@ def run_parallel(*stages):
 
     jobs = []
     for stage, device in zip(stages, devices):
-        log_path = os.path.join(OUT, "logs", (f"{DATASET}_" if is_ce() or is_prepared() else "") + f"{stage.replace('@', '_')}_seed{SEED}.log")
+        log_path = os.path.join(OUT, "logs", (f"{DATASET}_" if is_ce() or is_prepared() else "") + stage.replace("@", "_") + ("" if split_stage(stage)[2] else f"_seed{SEED}") + ".log")
         print(f"==== {stage} on {device}, log: {log_path}", flush = True)
         thread = threading.Thread(target = work, args = (stage, device, log_path))
         thread.start()
@@ -1140,6 +1643,23 @@ def run_parallel(*stages):
         raise RuntimeError(f"Failed: {', '.join(errors)}")
 
 
+def attach():
+    # attaches the outputs in ATTACH under INPUTS, where the stages look for earlier runs
+    for handle in ATTACH:
+        if handle in ATTACHED:
+            continue
+        import kagglehub
+        path = kagglehub.notebook_output_download(handle)
+        same = [other for other, other_path in ATTACHED.items() if other_path == path]
+        if same:
+            raise RuntimeError(f"Kaggle put {handle} at the same place as {same[0]} ({path}), so only one of them can be used. "
+                               "Attach one version per session, or make a dataset of each output (New Dataset on its Output tab) and add those")
+        if not path.startswith(INPUTS):
+            raise RuntimeError(f"{handle} is at {path}, not under {INPUTS}")
+        ATTACHED[handle] = path
+        print(f"Attached {handle} at {path}")
+
+
 def run(*stages):
     # a list of stages inside the list is run in parallel
     unknown = [stage for item in stages for stage in (item if isinstance(item, (list, tuple)) else [item])
@@ -1147,20 +1667,28 @@ def run(*stages):
     if unknown:
         raise ValueError(f"Unknown stage: {', '.join(unknown)}")
     clone()
+    attach()
     for stage in stages:
         if isinstance(stage, (list, tuple)):
             run_parallel(*stage)
         else:
             print(f"==== {stage}", flush = True)
-            name, _parallel.window = split_stage(stage)
+            name, _parallel.window, _parallel.seed = split_stage(stage)
             try:
                 globals()[f"stage_{name}"]()
             finally:
-                _parallel.window = None
+                _parallel.window = _parallel.seed = None
+    if PROBLEMS:
+        print(f"\n==== {len(PROBLEMS)} PROBLEM(S), send me this list:")
+        for problem in PROBLEMS:
+            print(f"     {problem}")
     if PAUSED_RUNS:
         print("\n==== NOT FINISHED, paused for the next session: " + ", ".join(sorted(set(PAUSED_RUNS))))
         print("     Next version: attach this version's output (Add Input), put \"restore\" first in STAGES")
         print("     (after \"setup\") and keep the rest as it is. results.tar.gz of this session is incomplete")
+    elif NOT_STARTED:
+        print("\n==== NOT FINISHED, no time left in this session for: " + ", ".join(sorted(set(NOT_STARTED))))
+        print("     Next version: attach this version's output (Add Input) and run the same STAGES again")
     elif any(stage == "restore" for stage in stages):
         print("\n==== All runs of this session are finished: results.tar.gz holds the complete results")
 
