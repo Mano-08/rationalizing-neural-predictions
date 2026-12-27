@@ -1,4 +1,4 @@
-"""Which class does a model look for evidence of? The random-word test, and averages in which every model counts where it looks.
+"""Which class does a model look for evidence of? Two tests without annotated rationales, and averages in which every model counts where it looks.
 
 A classifier of two classes needs the evidence for one of them only: "nothing found" can stand for the other. Reads the
 output of finished runs and needs no GPU. For every run, <run>__<attention>/attention.npz (--save_attention) holds the
@@ -11,6 +11,11 @@ For every run:
                       annotated rationale is needed
   looks_for           the classes whose evidence it looks for: both, or only the one that it does not predict from random
                       selections, if these get the same answer in more than --threshold of the documents
+  words_lean          only with --train and --texts (the word test): for either class, the share of the documents with this
+                      prediction in which the selected words speak for it more than the whole document does. A word speaks
+                      for a class by its log odds in the training documents of the two classes. More than half: the model
+                      looks for this class. Random selections are at one half. The task must be one in which single words
+                      speak for a class
   above_random        micro F1 minus that of random selections of the same sizes, on the documents of either label. This
                       needs annotated rationales and shows whether the test is right
 For every group of runs that differ in their seed only, and for all runs together ("all"):
@@ -21,6 +26,7 @@ For every group of runs that differ in their seed only, and for all runs togethe
                       predictors, so the selection depends on it
   gain                weighted minus averaged, with a 95% bootstrap interval over documents"""
 import argparse
+import collections
 import json
 import os
 import re
@@ -28,6 +34,7 @@ import re
 import numpy as np
 
 from agreement import count, count_iou, f1, find_groups, load_run, select
+from metrics import is_trivial
 
 
 def read_answers(folder, labels):
@@ -53,6 +60,40 @@ def looks_for(random_positive, threshold = 0.9):
     if random_positive > threshold:
         return [0]
     return [1] if random_positive < 1 - threshold else [0, 1]
+
+
+def word_log_odds(train, min_documents = 20, smoothing = 5):
+    """How much a word speaks for class 1: the logarithm of the share of the training documents of class 1 that contain it,
+    minus that of class 0. Stopwords, punctuation and words in fewer than min_documents documents are left out."""
+    documents, sizes = [collections.Counter(), collections.Counter()], [0, 0]
+    with open(train) as f:
+        for line in f:
+            words, label = json.loads(line)[:2]
+            documents[label].update({str(word) for word in words})
+            sizes[label] += 1
+    share = lambda word, label: np.log((documents[label][word] + smoothing)/(sizes[label] + 2*smoothing))
+    return {word: float(share(word, 1) - share(word, 0)) for word in set(documents[0]) | set(documents[1])
+            if documents[0][word] + documents[1][word] >= min_documents and not is_trivial(word)}
+
+
+def read_words(path, texts):
+    # the word behind every score of load_run. texts: the documents of the run in the same order, as [words, label, ...]
+    with np.load(path) as data:
+        lengths, labels, word_ids = data["lengths"], data["labels"], data["word_ids"]
+    if len(texts) < len(labels) or any(text[1] != label for text, label in zip(texts, labels)):
+        raise ValueError(f"{path} was not written for these documents")
+    bounds = np.concatenate([[0], np.cumsum(lengths)])
+    return [[str(text[0][i]) for i in word_ids[a:b] if i >= 0] for text, a, b in zip(texts, bounds, bounds[1:])]
+
+
+def words_lean(selections, words, odds, answers):
+    # for either class: share of the documents with this prediction whose selected words speak for it more than all words
+    lean = []
+    for selected, document in zip(selections, words):
+        values = np.array([odds.get(word, 0.0) for word in document])
+        lean.append(values[selected].mean() - values.mean() if selected.any() else 0.0)
+    lean, answers = np.array(lean), np.asarray(answers)
+    return [float(np.mean(lean[answers == label]*sign > 0)) if (answers == label).any() else None for label, sign in ((0, -1), (1, 1))]
 
 
 def evidence_weights(random_positive, votes):
@@ -107,7 +148,12 @@ def average(runs, answers, random_positive, sparsity, window = 1, num_samples = 
 
 def main(args):
     groups, reports = {}, {"runs": {}, "groups": {}}
-    print(f"{'run':38s} random -> 1  looks for  F1 above random, label 0 | 1")
+    odds, texts = None, None
+    if args.train:
+        odds = word_log_odds(args.train)
+        with open(args.texts) as f:
+            texts = [json.loads(line) for line in f]
+    print(f"{'run':38s} random -> 1  looks for  F1 above random, label 0 | 1{'  words lean to the prediction, 0 | 1' if odds else ''}")
     for name, seeds in sorted(find_groups(args.roots, args.include, args.exclude).items()):
         if not name.endswith(f"__{args.attention}"):
             continue
@@ -119,10 +165,16 @@ def main(args):
             labels, attention = read_labels(path), load_run(path)
             answers = read_answers(own if os.path.exists(os.path.join(own, "per_example.json")) else folder, labels)
             report = examine(attention, read_answers(f"{run}__{args.random}", labels), labels, args.sparsity, args.window, args.threshold)
+            if odds:
+                report["words_lean"] = words_lean([select(scores, args.sparsity, args.window) for scores, _ in attention], read_words(path, texts), odds, answers)
             reports["runs"][os.path.basename(run)] = report
             groups.setdefault(name[:-len(f"__{args.attention}")], []).append((attention, answers, report))
             line = f"{os.path.basename(run):38s} {100*report['random_positive']:9.0f}%  {' and '.join(str(c) for c in report['looks_for']):9s}"
-            print(line + (f"  {report['above_random'][0]:5.1f} | {report['above_random'][1]:5.1f}" if "above_random" in report else ""), flush = True)
+            if "above_random" in report:
+                line += f"  {report['above_random'][0]:5.1f} | {report['above_random'][1]:5.1f}"
+            if "words_lean" in report:
+                line += "            " + " | ".join("   -" if share is None else f"{100*share:3.0f}%" for share in report["words_lean"])
+            print(line, flush = True)
     if len(groups) == 0:
         raise SystemExit(f"No runs ..._seed<N>__{args.attention} with an attention.npz found")
     if len(groups) > 1:
@@ -159,9 +211,15 @@ def parse_args():
     parser.add_argument("--window", type = int, default = 1)
     # A model looks for one class only if it gives the same answer to more than this share of random selections
     parser.add_argument("--threshold", type = float, default = 0.9)
+    # The word test: training documents, and the documents of the runs, both as lines of [words, label, ...]
+    parser.add_argument("--train", type = str, default = None)
+    parser.add_argument("--texts", type = str, default = None)
     parser.add_argument("--num_samples", type = int, default = 2000)
     parser.add_argument("--save_path", type = str, default = None)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if (args.train is None) != (args.texts is None):
+        parser.error("--train and --texts belong together")
+    return args
 
 
 if __name__ == "__main__":

@@ -35,6 +35,32 @@ def test_margin_of_random_selections_is_zero_on_average():
     assert sides.above_random(gold, gold) == pytest.approx(100 - 100*np.mean([g.mean()*g.sum() for g in gold])/np.mean([g.sum() for g in gold]))
 
 
+def write_texts(path, documents):
+    path.write_text("".join(json.dumps(document) + "\n" for document in documents))
+
+
+def test_words_that_speak_for_a_class(tmp_path):
+    # "good" is in every positive document and in a tenth of the others, "bad" the other way round
+    write_texts(tmp_path / "train.jsonl", [[["the", "film", "good"] + ["bad"]*(i % 10 == 0), 1] for i in range(100)] +
+                [[["the", "film", "bad"] + ["good"]*(i % 10 == 0) + ["rare"]*(i < 5), 0] for i in range(100)])
+    odds = sides.word_log_odds(tmp_path / "train.jsonl")
+    assert set(odds) == {"film", "good", "bad"}
+    assert odds["film"] == 0 and odds["good"] == pytest.approx(np.log(105/15)) and odds["bad"] == pytest.approx(-odds["good"])
+
+
+def test_selected_words_lean_to_the_class_that_a_model_looks_for():
+    odds = {"good": 1.0, "bad": -1.0}
+    words = [["good", "film", "bad", "film"]]*4
+    pick = lambda *places: np.isin(np.arange(4), places)
+    answers = np.array([0, 0, 1, 1])
+    assert sides.words_lean([pick(0)]*4, words, odds, answers) == [0.0, 1.0]
+    assert sides.words_lean([pick(2)]*4, words, odds, answers) == [1.0, 0.0]
+    assert sides.words_lean([pick(2), pick(2), pick(0), pick(0)], words, odds, answers) == [1.0, 1.0]
+    # neutral words lean to neither class, and a class that is never predicted has no share
+    assert sides.words_lean([pick(1)]*4, words, odds, answers) == [0.0, 0.0]
+    assert sides.words_lean([pick(0)]*4, words, odds, np.ones(4, int)) == [None, 1.0]
+
+
 def write_run(folder, name, attention, gold, labels, answers, random_answers):
     # the output of run_words.py that the tool reads
     for suffix, given in [("tail", answers), ("tail_random", random_answers)]:
@@ -111,10 +137,22 @@ def test_tool_reads_the_output_of_the_pipeline(monkeypatch, tmp_path, data, mode
         os.makedirs(f"{name}__{probe}")
         os.symlink(os.path.join(name, "checkpoints"), os.path.join(f"{name}__{probe}", "checkpoints"))
         run(run_words, monkeypatch, "--evaluate", "--seed", 1, "--mask_special_tokens", *options, *common(model_path, data, f"{name}__{probe}"))
-    run(sides, monkeypatch, tmp_path, "--save_path", tmp_path / "sides.json", "--num_samples", 20)
+    texts = os.path.join(data, "test.jsonl")
+    run(sides, monkeypatch, tmp_path, "--save_path", tmp_path / "sides.json", "--num_samples", 20, "--train", os.path.join(data, "train.jsonl"), "--texts", texts)
     report = load(str(tmp_path), "sides.json")["runs"]["a2r_seed1"]
     labels = sides.read_labels(f"{name}__tail/attention.npz")
     correct = load(f"{name}__tail_random", "per_example.json")["correct"]
     assert report["f1"] == pytest.approx(100*load(f"{name}__tail", "results.json")["rationales"]["micro"]["F1"])
     assert report["random_positive"] == pytest.approx(np.mean([label if right else 1 - label for label, right in zip(labels, correct)]))
     assert len(load_run(f"{name}__tail/attention.npz")) == len(labels)
+    # the word test: every score of load_run has its word, and the shares are those of a direct count
+    with open(texts) as f:
+        documents = [json.loads(line) for line in f]
+    words = sides.read_words(f"{name}__tail/attention.npz", documents)
+    assert [len(document) for document in words] == [len(scores) for scores, _ in load_run(f"{name}__tail/attention.npz")]
+    assert all(set(found) <= {str(word) for word in document[0]} for found, document in zip(words, documents))
+    assert len(report["words_lean"]) == 2 and all(share is None or 0 <= share <= 1 for share in report["words_lean"])
+    with pytest.raises(ValueError):
+        sides.read_words(f"{name}__tail/attention.npz", documents[:-1])
+    with pytest.raises(SystemExit):
+        run(sides, monkeypatch, tmp_path, "--train", texts)

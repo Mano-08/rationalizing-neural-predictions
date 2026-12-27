@@ -107,9 +107,21 @@
 #   smoke_r6  generators alone and averaged, and a student, on small subsets (minutes)
 #   a2r_ce, ni_ce  A2R and NI with the objective as published. The released code, and so all
 #             other runs, applies the softmax twice
+#   a2r_weak, a2r_strong  A2R with only one of the two deviations of the released code: its cross-entropy but the
+#             published weight of the closeness term, or the usual cross-entropy but the released weight
+#   a2r_orig  A2R with the objective in the code of its authors (Yu et al., 2021): the usual cross-entropy, but a closeness
+#             term that is far stronger than the published one of the base paper
+#   released_ce, frozen_ce  NI with the alignment defect of the released code, and the frozen generator, with the objective
+#             as published
+#   a2r_alone  A2R without the closeness term, so that its generator learns alone
 #   a2r_neg, a2r_pos  A2R whose start values make it look for the evidence of class 0 or 1
 #   a2r_abs   A2R whose attention follows the strength of the evidence, whichever class it speaks for
-#   smoke_loss  four of these five on small subsets (minutes)
+#   a2r_mini, a2r_mini_ce  A2R with a small generator (MiniLM) and BERT as the predictor, nothing else changed: with the
+#             released objective, and with the published one
+#   a2r_half, a2r_half_ce  the same with the first six of BERT's twelve layers as the generator
+#   smoke_loss  four of these on small subsets (minutes)
+#   smoke_cause  a2r_orig and a2r_strong on small subsets (minutes)
+#   smoke_mini  a2r_mini and a2r_half on small subsets (minutes)
 #   llm       a language model (Qwen3-8B, on both GPUs) points to the evidence in every test document, without
 #             any training: it rates the phrases of a review (USR) or names sentences (MultiRC, FEVER)
 #   smoke_llm  the same for 16 documents (minutes)
@@ -146,6 +158,8 @@ WINDOW = 1             # rank tokens by attention averaged over this many tokens
 DATASET = "usr"        # "usr" (USR Movie Review), "multirc", "fever", "hatexplain", "yelp" or a key of HOTEL
 TIME_LIMIT_HOURS = 9.5 # stop training after this long and evaluate the best checkpoint, so that a run
                        # fits into a 12-hour Kaggle session (USR runs since round 2, MultiRC/FEVER always)
+SNAPSHOTS = 250        # every this many updates (every 50 until update 500), store what the model selects on 200 test
+                       # texts; the training stays the same
 # MultiRC/FEVER sessions that do not fit into one Kaggle session (added 2026-12-21): training pauses
 # EVAL_RESERVE_HOURS before SESSION_HOURS after the start of this cell, saves its full state
 # (runs/<run>/checkpoints/resume.pt) and the session ends normally, so that Kaggle keeps its output.
@@ -249,6 +263,10 @@ FROZEN_LR = 1e-3
 # Round 6 (2026-12-25), fixed before any run: generators trained alone and averaged over seeds
 # (model/averaging.py). Name -> encoder and its version on the Hugging Face Hub (None = BERT)
 GENERATORS = {"mini": ("nreimers/MiniLM-L6-H384-uncased", "3276f0fac9d818781d7a1327b3ff818fc4e643c0"), "bert": (None, None)}
+# Objective of the stage a2r_orig, options of run_words.py
+ORIGINAL_A2R = ["--standard_loss", "--closeness", "two_way_kl", "--proximity", 1.0]
+# Layers of the generator in the stages a2r_half and a2r_half_ce
+HALF_OF_BERT = 6
 # Generators per averaged run. The run with SEED = S averages those trained with seeds
 # 5(S-1)+1, ..., 5S: runs with different seeds share no generator
 AVERAGE_OVER = 5
@@ -290,8 +308,10 @@ STATUS_EVERY = 300
 
 # stages that are one independent training run and may run in parallel
 # Stages that may have a seed of their own (stage@sN)
-OWN_SEED_STAGES = ["a2r", "ni", "released", "a2r_ce", "ni_ce", "a2r_neg", "a2r_pos", "a2r_abs"]
-PARALLEL_STAGES = ["ni", "released", "a2r", "a2r_ce", "ni_ce", "a2r_neg", "a2r_pos", "a2r_abs", "exp", "cos", "closed", "full", "judge", "frozen", "frozen_ni", "frozen_en", "frozen_closed",
+OWN_SEED_STAGES = ["a2r", "ni", "released", "a2r_ce", "ni_ce", "a2r_weak", "a2r_strong", "a2r_orig", "a2r_alone", "a2r_neg", "a2r_pos", "a2r_abs",
+                   "released_ce", "frozen_ce", "a2r_mini", "a2r_mini_ce", "a2r_half", "a2r_half_ce"]
+PARALLEL_STAGES = ["ni", "released", "a2r", "a2r_ce", "ni_ce", "a2r_weak", "a2r_strong", "a2r_orig", "a2r_alone", "a2r_neg", "a2r_pos", "a2r_abs",
+                   "released_ce", "frozen_ce", "a2r_mini", "a2r_mini_ce", "a2r_half", "a2r_half_ce", "exp", "cos", "closed", "full", "judge", "frozen", "frozen_ni", "frozen_en", "frozen_closed",
                    "dr", "vicinal", "ni_coupled", "a2r_coupled", "frozen_x",
                    "a2r_dm", "ni_dm", "released_dm", "frozen_dm", "a2r_dm_poe", "frozen_dm_poe", "frozen_x_poe",
                    "rel_frozen", "rel_tuned", "rel_untrained", "frozen_lr",
@@ -533,8 +553,10 @@ def train_run(name, *args):
     print(f"== {name}")
     # the faithfulness judge is used as soon as it has been trained
     judge = ["--faithfulness_model", judge_path()] if os.path.exists(judge_path()) else []
+    # what the model selects during training, only for a generator and a predictor that learn together
+    snapshots = [] if "--generators" in args else ["--snapshots", SNAPSHOTS]
     python("run_words.py", "--train", "--evaluate", *common(), *selection(), *judge, "--time_limit_hours", TIME_LIMIT_HOURS,
-           "--save_path", save_path, *args)
+           *snapshots, "--save_path", save_path, *args)
 
 
 def ce_setup():
@@ -757,6 +779,68 @@ def stage_ni_ce():
     not_for_ce("ni_ce")
     need(stats_path("train_replacement_probs.pkl"), "setup")
     train_run("ni_ce", "--inject_noise", "--noise_p", P, "--standard_loss")
+
+
+def stage_a2r_weak():
+    # The released code sums the closeness term over the batch but averages the cross-entropy, so its weight per review is
+    # --proximity times the batch size. Here, it is 0.1, as published; the cross-entropy is that of the released code
+    not_for_ce("a2r_weak")
+    train_run("a2r_weak", "--proximity", 0.1/BATCH)
+
+
+def stage_a2r_strong():
+    # the other way round: the usual cross-entropy, and the weight that the closeness term has in the released code
+    not_for_ce("a2r_strong")
+    train_run("a2r_strong", "--standard_loss", "--proximity", 0.1*BATCH)
+
+
+def stage_a2r_orig():
+    # the objective in the code of the original A2R (Yu et al., 2021): the usual cross-entropy, the KL divergences in both
+    # directions in place of the Jensen-Shannon divergence, and weight 1
+    not_for_ce("a2r_orig")
+    train_run("a2r_orig", *ORIGINAL_A2R)
+
+
+def stage_released_ce():
+    # NI as in the released code (with its alignment defect), but with the objective as published
+    not_for_ce("released_ce")
+    need(stats_path("train_replacement_probs.pkl"), "setup")
+    train_run("ni_released_ce", "--inject_noise", "--noise_p", P, "--legacy_alignment", "--standard_loss")
+
+
+def stage_frozen_ce():
+    # the frozen generator with the objective as published
+    not_for_ce("frozen_ce")
+    train_run("frozen_ce", "--freeze_encoder_bb", "--standard_loss")
+
+
+def stage_a2r_alone():
+    # no closeness term: the generator does not hear from the rationale-based predictor
+    not_for_ce("a2r_alone")
+    train_run("a2r_alone", "--proximity", 0)
+
+
+def stage_a2r_mini():
+    # a small encoder for the generator; the predictor and everything else as in A2R
+    not_for_ce("a2r_mini")
+    train_run("a2r_mini", *generator_options("mini"))
+
+
+def stage_a2r_mini_ce():
+    # the same with the objective as published
+    not_for_ce("a2r_mini_ce")
+    train_run("a2r_mini_ce", *generator_options("mini"), "--standard_loss")
+
+
+def stage_a2r_half():
+    # the first half of BERT's layers as the generator's encoder: as large per layer, but half as deep
+    not_for_ce("a2r_half")
+    train_run("a2r_half", "--generator_layers", HALF_OF_BERT)
+
+
+def stage_a2r_half_ce():
+    not_for_ce("a2r_half_ce")
+    train_run("a2r_half_ce", "--generator_layers", HALF_OF_BERT, "--standard_loss")
 
 
 def stage_a2r_neg():
@@ -1180,15 +1264,32 @@ def stage_smoke_r6():
 
 
 def stage_smoke_loss():
-    # A2R and NI with the objective as published, and A2R with the other options of 2026-12-26, on small subsets for one epoch
-    # (minutes); "smoke" runs are ignored by probe and pack
+    # A2R and NI with the objective as published, and A2R with other options of 2026-12-26
     not_for_ce("smoke_loss")
     need(stats_path("train_replacement_probs.pkl"), "setup")
+    smoke_runs([("a2r_ce", ["--standard_loss"]), ("ni_ce", ["--inject_noise", "--noise_p", P, "--standard_loss"]),
+                ("a2r_neg", ["--start_side", 0]), ("a2r_abs", ["--strength_attention"])])
+
+
+def stage_smoke_cause():
+    # A2R with a strong closeness term: as in the code of its authors, and with the weight of the released code
+    not_for_ce("smoke_cause")
+    smoke_runs([("a2r_orig", ORIGINAL_A2R), ("a2r_strong", ["--standard_loss", "--proximity", 0.1*BATCH])])
+
+
+def stage_smoke_mini():
+    # A2R with the smaller generators
+    not_for_ce("smoke_mini")
+    smoke_runs([("a2r_mini", generator_options("mini")), ("a2r_half", ["--generator_layers", HALF_OF_BERT])])
+
+
+def smoke_runs(runs):
+    # small subsets, one epoch (minutes); "smoke" runs are ignored by probe and pack
     subsets = ["--train_subset", 400, "--valid_subset", 100, "--test_subset", 100, "--num_epochs", 1]
-    for name, options in [("a2r_ce", ["--standard_loss"]), ("ni_ce", ["--inject_noise", "--noise_p", P, "--standard_loss"]),
-                          ("a2r_neg", ["--start_side", 0]), ("a2r_abs", ["--strength_attention"])]:
+    for name, options in runs:
         print(f"== smoke {name}", flush = True)
-        python("run_words.py", "--train", "--evaluate", *common(), *subsets, *options, "--save_path", os.path.join(OUT, f"smoke_{DATASET}_{name}"))
+        python("run_words.py", "--train", "--evaluate", *common(), *subsets, *options, "--snapshots", 25, "--snapshot_subset", 32,
+               "--save_path", os.path.join(OUT, f"smoke_{DATASET}_{name}"))
 
 
 def stage_smoke_r5():
@@ -1260,7 +1361,7 @@ def training_options(run_path):
     with open(config_path) as f:
         config = json.load(f)
     options = []
-    for key in ["model", "max_length", "sparsity", "generator_layers"]:
+    for key in ["model", "max_length", "sparsity", "generator_model", "generator_revision", "generator_layers"]:
         if config.get(key) is not None:
             options += [f"--{key}", config[key]]
     if config.get("mask_special_tokens"):
@@ -1567,7 +1668,7 @@ def stage_table():
 def stage_pack():
     archive_path = os.path.join(os.path.dirname(OUT), "results.tar.gz")
     with tarfile.open(archive_path, "w:gz") as archive:
-        for name in ["results.json", "per_example.json", "config.json", "metrics.json", "attention.npz", "answers.json", "ratings.npz"]:
+        for name in ["results.json", "per_example.json", "config.json", "metrics.json", "attention.npz", "snapshots.npz", "answers.json", "ratings.npz"]:
             for path in sorted(glob.glob(os.path.join(OUT, "**", name), recursive = True)):
                 archive.add(path, arcname = os.path.relpath(path, OUT))
     print(f"Results saved to ==> {archive_path}")

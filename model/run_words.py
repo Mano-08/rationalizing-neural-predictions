@@ -24,6 +24,7 @@ from models import (BlackBoxPredictor, FullTextClassifier, RationaleExtractor,
 from movies import REPLACEMENT_PROBS, DataLoaderFactory
 from noise import (SCHEDULES, SIGNALS, ConstantSchedule, create_noise_schedule,
                    js_div_per_example, normalized_attention_entropy)
+from snapshots import Snapshots
 
 logging.set_verbosity_error()
 
@@ -94,6 +95,9 @@ def parse_args():
     # Trains with the objective as published (standard_objective). The released code deviates from it:
     # above all, it applies the softmax twice, which leaves confident mistakes almost without a gradient
     parser.add_argument('--standard_loss', action = "store_true")
+    # With --standard_loss: how the distance between the two predictors is measured. js: the Jensen-Shannon divergence, as
+    # published. two_way_kl: the KL divergences in both directions, as in the code of the original A2R (with --proximity 1)
+    parser.add_argument('--closeness', choices = ['js', 'two_way_kl'], default = 'js')
     # Starts the scorer of the generator in the direction of its classifier's evidence for
     # one class (0 or 1), so that it looks for this class. By default, chance decides.
     parser.add_argument('--start_side', type = int, choices = [0, 1], default = None)
@@ -152,6 +156,10 @@ def parse_args():
     parser.add_argument('--aopc_bins', type = float, nargs = '*', default = [0.01, 0.05, 0.1, 0.2, 0.5])
     # Save the attention of every test token to attention.npz
     parser.add_argument('--save_attention', action = "store_true")
+    # Every N updates, and more often at the start, store what the model selects and predicts on the first test texts
+    # (snapshots.py). The training stays the same
+    parser.add_argument('--snapshots', type = int, default = 0)
+    parser.add_argument('--snapshot_subset', type = int, default = 200)
     return parser.parse_args()
 
 
@@ -203,6 +211,12 @@ def main(args):
         if args.train:
             teachers = load_generators(args.imitate, tokenizer, args.device, args.teacher_random_positive)
 
+    if args.closeness != 'js' and not args.standard_loss:
+        raise ValueError("--closeness needs --standard_loss: the released loss has a closeness term of its own")
+    if args.snapshots and (args.generator_only or args.generators):
+        raise ValueError("--snapshots is for a generator and a rationale-based predictor that are trained together")
+    if args.snapshots and args.train and args.selection_method == "random":
+        raise ValueError("--snapshots would change the random selections of the training")
     rp_model = None
     if args.generator_only:
         if args.inject_noise or args.selection_perturbation > 0:
@@ -210,8 +224,8 @@ def main(args):
     else:
         rp_model = RationalePredictor(num_labels = 2, model = args.model, freeze_encoder = args.freeze_encoder_rp).to(args.device)
         print(f"Rationale Predictor: {get_num_params(rp_model)} parameters")
-        rp_model.standard_loss = args.standard_loss
-    bb_model.standard_loss = args.standard_loss
+        rp_model.standard_loss, rp_model.closeness = args.standard_loss, args.closeness
+    bb_model.standard_loss, bb_model.closeness = args.standard_loss, args.closeness
 
     rationale_selector = SelectorFactory(args.sparsity, args.max_length, tokenizer.pad_token_id, args.device, args.seed, args.selection_window).create_selector(args.selection_method)
 
@@ -268,6 +282,26 @@ def main(args):
             else:
                 noise_schedule = ConstantSchedule(p = 0.0)
 
+            snapshots = None
+            if args.snapshots:
+                snapshots = Snapshots(
+                    path = os.path.join(args.save_path, "snapshots.npz"),
+                    every = args.snapshots,
+                    loader = DataLoaderFactory(
+                        data_path = args.data_path,
+                        batch_size = args.batch_size,
+                        tokenizer = tokenizer,
+                        max_length = args.max_length,
+                        shuffle = False,
+                        subset = args.snapshot_subset
+                    ).create_dataloader("test", False),
+                    tokenizer = tokenizer,
+                    selector = rationale_selector,
+                    extractor = validation_rationale_extractor,
+                    selectable_fn = selectable_fn,
+                    device = args.device
+                )
+
             train(
                 bb_model = bb_model,
                 bb_optimizer = bb_optimizer,
@@ -292,6 +326,7 @@ def main(args):
                 perturbation_generator = torch.Generator().manual_seed(0 if args.seed is None else args.seed),
                 special_token_ids = (tokenizer.pad_token_id, tokenizer.sep_token_id, tokenizer.cls_token_id),
                 time_limit_hours = args.time_limit_hours,
+                snapshots = snapshots,
             )
 
     if args.evaluate:
@@ -388,6 +423,7 @@ def train(
     perturbation_generator = None,
     special_token_ids = (),
     time_limit_hours = None,
+    snapshots = None,
     ):
 
     with tqdm(total=num_epochs * len(train_loader)) as pb:
@@ -414,6 +450,8 @@ def train(
         # training loop
         bb_model.train()
         rp_model.train()
+        if snapshots is not None:
+            snapshots.take(0, bb_model, rp_model)
         for epoch in range(num_epochs):
             for batch in train_loader:
 
@@ -533,6 +571,8 @@ def train(
                 running_noise_p += noise_p
                 running_exposure += exposure
                 global_step += 1
+                if snapshots is not None:
+                    snapshots.after(global_step, bb_model, rp_model)
 
                 # validation step
                 if global_step % eval_every == 0:

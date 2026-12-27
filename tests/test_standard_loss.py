@@ -50,6 +50,26 @@ def test_standard_objective():
     assert torch.allclose(js_div(P[:3], Q[:3]) + js_div(P[3:], Q[3:]), js_div(P, Q))
 
 
+def test_the_objective_in_the_code_of_the_original_a2r():
+    # run_movie_arc2_token_level_neurips21.ipynb of github.com/Gorov/Understanding_Interlocking: the closeness term there
+    gradients = {}
+    for name in ("theirs", "ours"):
+        (a, labels), (b, _) = predictions(3), predictions(9)
+        P, Q = torch.softmax(a, -1), torch.softmax(b, -1).detach()
+        if name == "theirs":
+            loss = F.cross_entropy(a, labels) + F.kl_div(torch.log(P), Q, reduction = "batchmean") + F.kl_div(torch.log(Q), P, reduction = "batchmean")
+        else:
+            loss = standard_objective(P, Q, labels, 1.0, "two_way_kl")
+        loss.backward()
+        gradients[name] = loss.item(), a.grad
+    assert gradients["ours"][0] == pytest.approx(gradients["theirs"][0]) and torch.allclose(gradients["ours"][1], gradients["theirs"][1])
+    # for predictions that differ little, 8 times the Jensen-Shannon divergence
+    P, Q, labels = torch.tensor([[0.7, 0.3]], dtype = torch.float64), torch.tensor([[0.699, 0.301]], dtype = torch.float64), torch.tensor([0])
+    alone = standard_objective(P, Q, labels, 0)
+    ratio = (standard_objective(P, Q, labels, 1.0, "two_way_kl") - alone)/(standard_objective(P, Q, labels, 1.0) - alone)
+    assert ratio.item() == pytest.approx(8, abs = 0.01)
+
+
 def test_the_released_loss_stays_the_default(model_path):
     (a, labels), (b, _) = predictions(2), predictions(8)
     P, Q = torch.softmax(a, -1), torch.softmax(b, -1)
@@ -60,6 +80,8 @@ def test_the_released_loss_stays_the_default(model_path):
         assert torch.equal(model.get_loss(**arguments), F.cross_entropy(own, labels) + 0.1*js_div(P, Q))
         model.standard_loss = True
         assert torch.allclose(model.get_loss(**arguments), standard_objective(own, Q if own is P else P, labels, 0.1))
+        model.closeness = "two_way_kl"
+        assert torch.allclose(model.get_loss(**arguments), standard_objective(own, Q if own is P else P, labels, 0.1, "two_way_kl"))
 
 
 @pytest.mark.parametrize("options", [[], ["--generator_only"], ["--inject_noise", "--noise_p", "0.2"]])
@@ -71,6 +93,18 @@ def test_training(monkeypatch, tmp_path, data_path, model_path, options):
         assert load(path, "config.json")["standard_loss"] is bool(loss)
         weights[name] = torch.load(os.path.join(path, "checkpoints", "bb_model.pt"), map_location = "cpu")["encoder.encoder.layer.1.output.dense.weight"]
     assert not torch.equal(weights["released"], weights["standard"])
+
+
+def test_training_with_the_objective_of_the_original_a2r(monkeypatch, tmp_path, data_path, model_path):
+    weights = {}
+    for closeness in ("js", "two_way_kl"):
+        path = str(tmp_path / closeness)
+        run(run_words, monkeypatch, "--train", "--evaluate", "--num_epochs", 1, "--seed", 1, "--standard_loss", "--closeness", closeness, "--proximity", 1.0, *common(model_path, data_path, path))
+        assert load(path, "config.json")["closeness"] == closeness
+        weights[closeness] = torch.load(os.path.join(path, "checkpoints", "bb_model.pt"), map_location = "cpu")["encoder.encoder.layer.1.output.dense.weight"]
+    assert torch.isfinite(weights["two_way_kl"]).all() and not torch.equal(weights["js"], weights["two_way_kl"])
+    with pytest.raises(ValueError, match = "--standard_loss"):
+        run(run_words, monkeypatch, "--train", "--num_epochs", 1, "--closeness", "two_way_kl", *common(model_path, data_path, str(tmp_path / "wrong")))
 
 
 def test_two_seeds_side_by_side(usr, tmp_path, monkeypatch):
@@ -94,6 +128,39 @@ def test_stage_options(usr):
     for stage in ("frozen@w4", "frozen@w", "a2r@s0", "a2r@s", "a2r@x2", "student_mini@s2"):
         with pytest.raises(ValueError, match = "Stage"):
             usr.split_stage(stage)
+
+
+def test_one_deviation_of_the_released_code_at_a_time(usr, monkeypatch):
+    calls = []
+    monkeypatch.setattr(usr, "python", lambda *args, ok_codes = (0,): calls.append(parsed([str(a) for a in args], run_words)))
+    monkeypatch.setattr(usr, "need", lambda *args: None)
+    monkeypatch.setattr(usr, "BATCH", 16)
+    for stage in ("a2r", "a2r_weak", "a2r_strong", "a2r_alone"):
+        assert stage in usr.PARALLEL_STAGES
+        usr.run(f"{stage}@s2")
+    assert names(calls) == [f"{stage}_tail_seed2" for stage in ("a2r", "a2r_weak", "a2r_strong", "a2r_alone")]
+    assert [(config["standard_loss"], config["proximity"]) for config in calls] == [(False, 0.1), (False, pytest.approx(0.00625)), (True, pytest.approx(1.6)), (False, 0)]
+    for changed, config in zip(({"proximity"}, {"standard_loss", "proximity"}, {"proximity"}), calls[1:]):
+        assert {name for name in config if config[name] != calls[0][name]} == changed | {"save_path"}
+
+
+def test_what_makes_generators_one_sided(usr, monkeypatch):
+    calls = []
+    monkeypatch.setattr(usr, "python", lambda *args, ok_codes = (0,): calls.append(parsed([str(a) for a in args], run_words)))
+    monkeypatch.setattr(usr, "need", lambda *args: None)
+    monkeypatch.setattr(usr, "BATCH", 16)
+    stages = ("a2r_ce@s2", "a2r_orig@s2", "released@s2", "released_ce@s2", "frozen@w5", "frozen_ce@w5@s1")
+    for stage in stages:
+        assert stage.split("@")[0] in usr.PARALLEL_STAGES
+        usr.run(stage)
+    assert names(calls) == ["a2r_ce_tail_seed2", "a2r_orig_tail_seed2", "ni_released_tail_seed2", "ni_released_ce_tail_seed2", "frozen_tail_w5_seed1", "frozen_ce_tail_w5_seed1"]
+    assert (calls[1]["standard_loss"], calls[1]["closeness"], calls[1]["proximity"]) == (True, "two_way_kl", 1.0)
+    for one, other, changed in ((0, 1, {"closeness", "proximity"}), (2, 3, {"standard_loss"}), (4, 5, {"standard_loss"})):
+        assert {name for name in calls[one] if calls[one][name] != calls[other][name]} == changed | {"save_path"}
+    calls.clear()
+    usr.run("smoke_cause")
+    assert names(calls) == ["smoke_usr_a2r_orig", "smoke_usr_a2r_strong"]
+    assert [(config["closeness"], config["proximity"]) for config in calls] == [("two_way_kl", 1.0), ("js", pytest.approx(1.6))] and all(config["standard_loss"] for config in calls)
 
 
 def test_smoke_runs(usr, monkeypatch):

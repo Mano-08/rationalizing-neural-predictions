@@ -29,17 +29,25 @@ def classification_loss(probabilities, labels, standard = False):
     return F.cross_entropy(probabilities, labels)
 
 
-def standard_objective(own, other, labels, proximity):
+def standard_objective(own, other, labels, proximity, closeness = "js"):
     # The objective as published: the cross-entropy of a predictor plus proximity
     # times the Jensen-Shannon divergence to the other one, averaged over the
     # texts. The released code deviates in both terms: in the first as described
     # above, and js_div exchanges the arguments of the KL divergences and sums
     # over the batch.
+    # closeness = "two_way_kl": instead of the Jensen-Shannon divergence, the KL
+    # divergences in both directions. A2R (Yu et al., 2021) is published with the
+    # former, but its code has the latter, with proximity 1. For predictions that
+    # differ little, it is 8 times as large, for others even more.
     tiny = torch.finfo(own.dtype).tiny
     P, Q = own.clamp_min(tiny), other.clamp_min(tiny)
-    M = (P + Q)/2
-    kl_to_M = lambda X: (X * (X.log() - M.log())).sum(-1)
-    return classification_loss(own, labels, standard = True) + proximity * ((kl_to_M(P) + kl_to_M(Q))/2).mean()
+    kl = lambda X, Y: (X * (X.log() - Y.log())).sum(-1)
+    if closeness == "two_way_kl":
+        divergence = kl(P, Q) + kl(Q, P)
+    else:
+        M = (P + Q)/2
+        divergence = (kl(P, M) + kl(Q, M))/2
+    return classification_loss(own, labels, standard = True) + proximity * divergence.mean()
 
 
 def poe_cross_entropy(att_pred, labels, query_logprobs = None):
@@ -80,6 +88,7 @@ def start_with_side(bb_model, side):
 
 class BlackBoxPredictor(nn.Module):
     standard_loss = False   # see standard_objective
+    closeness = "js"        # see standard_objective
 
     def __init__(self, num_labels:int, model:str, freeze_encoder:bool, num_layers:Optional[int] = None, revision:Optional[str] = None):
         super().__init__()
@@ -145,7 +154,7 @@ class BlackBoxPredictor(nn.Module):
 
     def get_loss(self, att_pred, hard_pred, labels, proximity, query_logprobs = None):
         if self.standard_loss:
-            return standard_objective(att_pred, hard_pred, labels, proximity)
+            return standard_objective(att_pred, hard_pred, labels, proximity, self.closeness)
         return poe_cross_entropy(att_pred, labels, query_logprobs) + proximity * js_div(att_pred, hard_pred)
 
 
@@ -173,6 +182,7 @@ class StrengthPredictor(BlackBoxPredictor):
 
 class RationalePredictor(nn.Module):
     standard_loss = False   # see standard_objective
+    closeness = "js"        # see standard_objective
 
     def __init__(self, num_labels:int, model:str, freeze_encoder:bool):
         super().__init__()
@@ -205,7 +215,7 @@ class RationalePredictor(nn.Module):
 
     def get_loss(self, att_pred, hard_pred, labels, proximity):
         if self.standard_loss:
-            return standard_objective(hard_pred, att_pred, labels, proximity)
+            return standard_objective(hard_pred, att_pred, labels, proximity, self.closeness)
         return classification_loss(hard_pred, labels) + proximity * js_div(att_pred, hard_pred)
 
 

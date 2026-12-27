@@ -37,6 +37,8 @@ dataset).
 | --- | --- |
 | `--seed` | Seeds initialization, batch order and noise. |
 | `--standard_loss` | Trains with the objective as published instead of the released loss, see above. |
+| `--closeness two_way_kl` | With `--standard_loss`: the closeness term as in the code of the original A2R (Yu et al., 2021), KL divergences in both directions; use `--proximity 1`. The default `js` is the Jensen-Shannon divergence, as published. |
+| `--snapshots N` | Stores every N updates (five times as often during the first 2N) what the model selects and predicts on the first 200 test texts (`--snapshot_subset`). The training stays exactly the same. |
 | `--legacy_alignment` | Trains with the released (shifted) alignment between selection and predictor input, see above. |
 | `--noise_schedule=constant` | Fixed noise level `--noise_p` (original NI, the default). |
 | `--noise_schedule=exponential\|cosine\|linear` | Open-loop decay from `--noise_p0` to `--noise_p`. `--noise_gamma` is the exponential decay rate **per epoch**. |
@@ -97,7 +99,9 @@ Generators that differ in their random seed only can select different tokens at 
     python run_words.py --evaluate --selection_method=random --data_path=... --save_path=../results/a2r_seed1__tail_random
     python sides.py ../results --attention tail --random tail_random --window 5
 
-A model that gives more than 90% of the random selections the same label looks for the evidence of the other label only. `sides.py` also averages the attention of several runs and lets each count where it looks. With annotated rationales, it reports the F1 of single runs, averages and weighted averages.
+A model that gives more than 90% of the random selections the same label looks for the evidence of the other label only. With `--train ../usr_movie_review/train.jsonl --texts ../usr_movie_review/test.jsonl`, `sides.py` adds a second test that needs no rationale-based predictor: for each label, the share of the documents with this prediction in which the selected words speak for it more than the whole document does. If it is at most one half, the model does not look for this label. A word speaks for a label by its log odds in the training documents, so this test needs a task in which single words speak for a label. `sides.py` also averages the attention of several runs and lets each count where it looks. With annotated rationales, it reports the F1 of single runs, averages and weighted averages.
+
+**When does a model become one-sided?** A run with `--snapshots 250` (all runs of `kaggle_run.py`) saves how its selections develop. `python snapshots.py ../results/results_v97/a2r_ce_tail_seed1 --data_path ../usr_movie_review --window 5` prints, for every snapshot, how far the F1 is above random selections on the texts of either class.
 
 **How much of the error is seed noise?** `python agreement.py ../results --include tail --window 5` reports the agreement of the seeds (kappa), the value of a vote, and the gain from averaging that they predict.
 
@@ -105,6 +109,7 @@ A model that gives more than 90% of the random selections the same label looks f
 | --- | --- |
 | `--start_side={0,1}` | Starts the attention in the direction of one class, so the generator looks for its evidence. For experiments on the cause. |
 | `--generator_only` | Trains a generator alone, as an attention-based classifier. `--generator_model` chooses its encoder. |
+| `--generator_model NAME`, `--generator_layers N` | Another encoder for the generator, or only the first N layers of its encoder. The rationale-based predictor keeps `--model`. Stages `a2r_mini` (MiniLM) and `a2r_half` (six of BERT's twelve layers) of `kaggle_run.py`. |
 | `--generators RUN RUN ...` | Trains the rationale predictor on the averaged attention of the generators of these runs. |
 | `--generator_only --imitate RUN RUN ...` | Trains one generator, the student, to reproduce this average. `--teacher_random_positive P P ...` weights the teachers by where they look. |
 

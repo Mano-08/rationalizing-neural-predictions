@@ -6,134 +6,99 @@ rationales; their Table 2), and our Limitations names both as open. This file
 lists the runs that add them, with the same models, seeds and protocol as the
 USR runs in the paper.
 
-## Round 6 (planned 2026-12-25, changed on 2026-12-26): half the evidence is enough
+## Round 6 (changed on 2026-12-27 after C1-C3): the training loss makes models one-sided
 
-**New title and theme (2026-12-26):** "Half the Evidence Is Enough: Why Unsupervised Rationales Depend on
-the Random Seed". The finished runs show what differs between seeds: 13 of our 21 fine-tuned USR models look
-for the evidence of **one class only**, ten of them for praise and three for criticism. Chance decides which. If
-such a model reads random words, it nearly always answers with the other class, so we can find these models
-without human annotation. If every model counts only where it looks, the average of the five plain A2R models
-rises from F1 27.1 to 35.0, and all 21 models together reach 38.5, our best result.
+**C1-C3 are done (v97-v99), and they change the story of the paper.** A model is *one-sided* if it looks for the evidence of
+one class only.
 
-**New since then:** we can also *choose* which class a model looks for, by its starting values alone. Small test models did
-this on the movie reviews and on seven other datasets, at nearly the same accuracy and the same training loss.
+| A2R on the movie reviews | loss in the released code | loss as published |
+| --- | --- | --- |
+| one-sided models | 5 of 5 | **0 of 3** |
+| F1 (phrases) | 23.4 | **33.0** |
+| agreement of two seeds (0 = chance, 1 = the same) | 0.23 | **0.52** |
+| accuracy | 90.0 | 90.0 |
 
-**What changed in this plan, and why.** No session of round 6 has run yet.
+- **Noise injection no longer helps** when the loss is as published: F1 31.3, against 33.0 without noise. With the loss in the
+  released code, it gained 5.6 points (as described) or 9.1 points (as released).
+- **The title "Half the Evidence Is Enough: Why Unsupervised Rationales Depend on the Random Seed" no longer fits.**
+  Please do not share or submit `paper/main.pdf` until I have rewritten it.
+
+**The open question: what in the loss does it?** My candidate is the *agreement term*, which asks the two parts of the model for the
+same answer. Four versions of the same method exist, and this term is up to about 100 times stronger in one than in another:
+
+| Version | Agreement term | One-sided models |
+| --- | --- | --- |
+| base paper, as published | weak: 0.1 | 0 of 3 |
+| base paper, released code | strong: 1.6, and the softmax is applied twice | 5 of 5 |
+| original A2R (2021), as published | 1.0 | not tested |
+| original A2R (2021), its code | the strongest: about 8 to 10 on this scale | **C4-C6 test it** |
+
+If the original A2R makes BERT one-sided as well, the paper is about a widely used idea and not about a mistake in one repository.
+
+### What changed in this plan, and why
 
 | Old | New | Why |
 | --- | --- | --- |
-| H1, D1 or S1 first | **C1, C2, C3 first** | The released code of the base paper computes the training loss differently from the formula in the paper: it applies the softmax twice. All our runs inherited this. Such a loss gives almost no correction for confident mistakes, and one-sided models make just such mistakes. So we have to know first whether A2R is also one-sided with the loss as published. If it is not, title and theme have to change |
-| everything else fixed | everything else **waits for C1-C3** | they decide which of the two losses the other sessions should use |
-| Step 1: a session of its own with `smoke_r6` | gone | C1 checks the new code itself in its first minutes (`smoke_loss`) |
-| one seed per session | C1 trains seeds 1 and 2 **side by side** (`a2r_ce@s1`, `a2r_ce@s2`) | the first session already answers most of the question |
-
-**Before the first session: commit, push to `ani` and paste the new `kaggle_run.py` into the notebook cell.**
+| after C1-C3: S1, Y1-Y3, E1, E2 and the others | **C4-C7 first** | the cause decides the new title and what the paper may claim |
+| Y1-Y3: A2R and noise injection on Yelp | later, with A2R in **both** versions of the loss | the question is now whether the loss matters on a second dataset too |
+| E1, E2 (small model) | later | the small model was a repair for BERT. With the loss as published, BERT hardly needs one |
+| S1, S2, H1-H3, W1, Q0-Q3, U1, D1, D2, A1-A3, H4, H5, B1 | **off the list for now** | they belong to the old story. None of them has run, so nothing is lost |
 
 ### Run these now, in this order
 
-`DATASET = "usr"`, `TRUNCATION = "left"`, `SEED = 1`, `BATCH = 16`, `ATTACH = []` in all three.
+**First commit, push to `ani` and paste the new `kaggle_run.py` into the notebook cell.** The version that you pushed on December 26
+does not know these stages.
+
+`DATASET = "usr"`, `TRUNCATION = "left"`, `SEED = 1`, `BATCH = 16`, `ATTACH = []` in all of them.
 GPU T4 x2, Internet on, Save Version -> Save & Run All.
 
-| # | STAGES | my estimate | save as |
-| --- | --- | --- | --- |
-| **C1** | `["setup", "smoke_loss", ["a2r_ce@s1", "a2r_ce@s2"], "probe", "pack"]` | 6-10 h (as v39, v41) | `results/results_v97` |
-| **C2** | `["setup", ["a2r_ce@s3", "ni_ce@s1"], "probe", "pack"]` | 6-10 h | `results/results_v98` |
-| **C3** | `["setup", ["ni_ce@s2", "ni_ce@s3"], "probe", "pack"]` | 6-10 h | `results/results_v99` |
+| # | When | STAGES | my estimate | save as |
+| --- | --- | --- | --- | --- |
+| **C4** | now | `["setup", "smoke_cause", ["a2r_orig@s1", "a2r_strong@s1"], "probe", "pack"]` | 5-9 h | `results/results_v102` |
+| **C5** | from Saturday, January 2 | `["setup", ["a2r_orig@s2", "a2r_strong@s2"], "probe", "pack"]` | 5-9 h | `results/results_v103` |
+| **C6** | from January 2 | `["setup", ["a2r_orig@s3", "a2r_strong@s3"], "probe", "pack"]` | 5-9 h | `results/results_v104` |
+| **C7** | from January 2 | `["setup", ["a2r_weak@s1", "a2r_weak@s2"], "probe", "pack"]` | 5-9 h | `results/results_v105` |
 
-- **Send me C1 as soon as you have it**, but start C2 without waiting for my answer: we need three seeds in any case.
-- The three together need about 18-30 h, so they may use up this week's GPU hours. If not all fit, C3 can wait until January 2.
-- `SEED` stays 1 in all three. The seed of a run is the number after `@s`.
-- C1 begins with four very short test runs. If one of them fails, the session stops within the first minutes: send me the output.
+- `a2r_orig`: the loss in the code of the original A2R. `a2r_strong`: the usual loss, with the agreement term as strong as in the
+  released code. `a2r_weak`: the released loss, with the agreement term as weak as published.
+- **Send me C4 as soon as you have it.** C5 and C6 are needed whatever it shows.
+- C1-C3 took 4.7 to 5.6 hours each, so about 13 of this week's 30 GPU hours should be left. That is enough for C4. Start C5
+  this week only if Kaggle still shows at least 9 free hours after C4.
+- C4 begins with two very short test runs. If one of them fails, the session stops within the first minutes: send me the output.
 - If a session ends with a list of `PROBLEM(S)` or with `NOT FINISHED`, send me that text. After `NOT FINISHED`,
   the next version attaches this one's output and runs the same `STAGES` again.
 
 ### Later sessions: do NOT start these yet
 
-After C1-C3 I tell you which of them to run, and with which loss.
+After C4-C6 I tell you which of them to run, and I fix their rules first.
 
-| # | DATASET | TRUNCATION | SEED | STAGES | ATTACH | my estimate | save as |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| S1 | `"usr"` | `"left"` | 1 | `["setup", ["a2r_neg", "a2r_pos"], "probe", "pack"]` | - | 6-10 h (as v39, v41) | `results/results_v95` |
-| Y1 | `"yelp"` | `"right"` | 1 | `["setup", ["a2r", "ni"], "probe", "attention", "pack"]` | - | 2.5-5 h | `results/results_v92` |
-| Y2 | `"yelp"` | `"right"` | 2 | same as Y1 | - | 2.5-5 h | `results/results_v93` |
-| Y3 | `"yelp"` | `"right"` | 3 | same as Y1 | - | 2.5-5 h | `results/results_v94` |
-| S2 | `"usr"` | `"left"` | 2 | same as S1 | - | 6-10 h | `results/results_v96` |
-| H1 | `"hotel_location"` | `"right"` | 1 | same as Y1 | - | 1.5-2.5 h | `results/results_v76` |
-| H2 | `"hotel_location"` | `"right"` | 2 | same as Y1 | - | 1.5-2.5 h | `results/results_v77` |
-| H3 | `"hotel_location"` | `"right"` | 3 | same as Y1 | - | 1.5-2.5 h | `results/results_v78` |
-| W1 | `"usr"` | `"left"` | 1 | `["setup", ["student_sides_a2r", "student_sides_all"], ["single_student_sides_a2r@w5", "single_student_sides_all@w5"], "probe", "pack"]` | 14 versions, see below | 5-7 h | `results/results_v80` |
-| Q0 | `"usr"` | `"left"` | 1 | `["setup", "smoke_llm"]` | - | 15 min | nothing to save |
-| Q1 | `"usr"` | `"left"` | 1 | `["setup", "llm", "pack"]` | - | 2-4 h | `results/results_v81` |
-| Q2 | `"multirc"` | `"right"` | 1 | same as Q1 | - | 2-4 h | `results/results_v82` |
-| Q3 | `"fever"` | `"right"` | 1 | same as Q1 | - | 2-4 h | `results/results_v83` |
+| # | What | Why |
+| --- | --- | --- |
+| C8 | the third seed of `a2r_weak`, and `released_ce@s1` | completes C7 |
+| R1, R2 | noise injection as released, and the frozen generator, both with the loss as published | do these remedies still help? |
+| Y1-Y3 | Yelp, A2R with both versions of the loss, 3 seeds | a second dataset at full size |
+| E1, E2 | a small model (MiniLM) in place of BERT | does the size of the model matter? |
 
-- `BATCH = 16` everywhere. GPU T4 x2, Internet on, Save Version -> Save & Run All.
-- **Y1 and H1 are the first sessions with these data on Kaggle.** Their setup downloads the data and checks them. If one stops
-  in the first minutes, send me the output before you start the next one.
-- Q0-Q3 (a language model, Qwen3-8B, points to the evidence without training) need **GPU T4 x2**, because the model is
-  split over both GPUs. One of the last lines of Q0 says how many seconds one review took. Up to 15 s is fine; if it is
-  more, send me the output before Q1-Q3.
-- The times are my estimates; for S1 and S2 they come from the plan of v39 and v41, which trained models of the same size.
+### What decides (fixed on 2026-12-27, before any of these runs)
 
-**Before W1: are the old outputs still there? (no GPU, about 10 minutes)** W1 needs the models that earlier sessions
-trained. The setting `ATTACH` attaches their versions:
-
-```python
-ATTACH = ["OWNER/NOTEBOOK/versions/8", "OWNER/NOTEBOOK/versions/9", ...]
-STAGES = ["inputs"]
-```
-
-- `OWNER/NOTEBOOK` is the part of the notebook's address after `kaggle.com/code/`.
-- The number is the one in the notebook's list of versions. It need not be the number of our `results_vNN`.
-- List the 14 versions whose output you saved as **v8, v9, v10, v11, v12, v13, v14, v27, v28, v29, v39, v40, v41, v42**.
-  Accelerator: None. Keep the list, W1 uses the same one. All other sessions have `ATTACH = []`.
-
-Expected: 24 runs, all of them with their models. Send me the output if there are fewer, or if it says `NO MODELS`.
-
-**Optional, only if GPU hours are left:**
-
-| # | DATASET | TRUNCATION | SEED | STAGES | ATTACH | my estimate | save as |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| U1 | `"usr"` | `"left"` | 1 | `["setup", "alone_mini", "student_mini", ["average_mini@w5", "single_student_mini@w5"], "probe", "pack"]` | - | 6-8 h | `results/results_v84` |
-| D1 | `"usr"` | `"left"` | 4 | `["setup", ["dr", "vicinal"], "probe", "pack"]` | - | 5-10.5 h (as v27-v29) | `results/results_v79` |
-| A1 | `"hatexplain"` | `"right"` | 1 | `["setup", "attention", "pack"]` | v64, v65, v66, v70, v71, v72 | under 1 h | `results/results_v85` |
-| A2 | `"multirc"` | `"right"` | 1 | same as A1 | v15-v20, v33-v35, v67-v69 | 1.5 h | `results/results_v86` |
-| A3 | `"fever"` | `"right"` | 1 | same as A1 | v21-v26, v36-v38, v73-v75 | 2 h | `results/results_v87` |
-| D2 | `"usr"` | `"left"` | 5 | same as D1 | - | 5-10.5 h | `results/results_v88` |
-| H4, H5 | `"hotel_location"` | `"right"` | 4, 5 | same as H1 | - | 1.5-2.5 h each | `results/results_v89`, `results/results_v90` |
-| B1 | `"usr"` | `"left"` | 1 | `["setup", "alone_bert", "pack"]` | - | 6-12 h | `results/results_v91` |
-
-The `attention` stage first prints how many runs it found: 18 for A1, 24 for A2, 21 for A3 and 2 in every Hotel and Yelp session.
-
-### What decides (fixed 2026-12-26, before any of these runs)
-
-A model is **one-sided** if it gives the same answer to more than 90% of the random selections. The **margin** is its F1 minus that
-of random selections, for the reviews of one class.
+A model is **one-sided** if it gives the same answer to more than 90% of the random selections. If 1 of 3 models is one-sided, seeds 4
+and 5 follow, and then at least 3 of 5 are needed.
 
 | Sessions | The paper may say | only if |
 | --- | --- | --- |
-| C1-C3 | "one-sided models do not come from the released loss" (title and theme stay) | at least 2 of the 3 A2R models trained with the loss as published are one-sided |
-| C1-C3 | nothing about one-sided models in general: title, abstract and claims change | none of the 3 is one-sided. If it is 1 of 3, seeds 4 and 5 follow, and at least 3 of 5 are needed |
-| C2, C3 | "noise injection helps with the published loss too" | reported whatever it is: the mean F1 of the three NI models against that of the three A2R models |
-| S1, S2 | "the side can be chosen" for the full-size method | in at least 3 of the 4 models, the margin of the chosen class is ahead by more than 10 points |
-| S1, S2 | "the random words name a side that we know in advance" | they do so in at least 3 of the 4 models |
-| S1, S2 | "at nearly the same accuracy" | the mean accuracy of the four is at most 2 points below that of the five plain A2R models (90.0) |
-| S1, S2 | "two models with chosen sides are as good as five plain ones" | F1 of the two models of a seed, each where it looks, at least 34.0 on average (five plain models: 35.0) |
-| Y1-Y3 | "one-sided models exist on a second dataset" | at least 1 of the 6 models is one-sided, and its margins differ by more than 10 points in the right direction. "Most plain models are": 2 of the 3 A2R models |
-| Y1-Y3 | "the test names the right class" | every one-sided model has its larger margin on the class that the test names |
-| Y1-Y3 | "noise injection makes more models look for both classes" there | the NI models look for more classes on average than the A2R models |
-| H1-H3 | "noise injection helps only by making models look for both classes" | if at least 2 of the 3 plain models look for both classes there: the mean F1 of NI is less than 2 points above that of A2R |
-| W1 | "a student of one-sided models looks for both classes" | its margin is at least 10 points on both classes, and its predictor passes the test |
-| W1 | "one model keeps the repair" | F1 of the student of the five A2R models at least 34.0 (their weighted average: 35.0) |
-| W1 | "one small model is more plausible than every single trained one" | F1 of the student of all 21 above 36.1, by a 95% interval |
-| Q1-Q3 | the F1 of the language model | always, whatever it is: one run per dataset, and no other question tried afterwards |
-| Q1 | "a language model without training is more plausible than every trained generator" | F1 above 38.5 (weighted average of all 21) |
-| Q2, Q3 | "knowledge removes the bias towards early sentences" | F1 above BM25 (51.3 and 51.1), and above random (17.5 and 15.3) on the documents without early evidence |
-| U1 | "five small generators are as plausible as the frozen generator with phrases" | mean F1 of the five at least 34.2 |
-| U1 | "one student can take the place of five generators" | its F1 is at most 1 point below the average of the five and above their mean |
-| D1 (D2) | "the test holds for models that we had not seen" | from the answers to random words alone, I predict F1 (one-sided 20-29.5, two-sided 28-36.5) and the class with the larger margin; both new models have to fit |
-| A1-A3 | "the gain from averaging is predictable without annotation" on that dataset | the predicted F1 of the average of two seeds is within 2 points for at least 3 of 4 methods |
-| B1 | "the predictor is needed for one-sidedness" | at most 1 of the 5 BERT generators trained alone has margins that differ by more than 10 points; "not needed" from 3 |
+| C4-C6 | "the agreement term of the original A2R makes BERT models one-sided", and the paper is about agreement in general | at least 2 of the 3 `a2r_orig` models are one-sided. If none is, the claims stay limited to the released code of the base paper |
+| C4-C6 | "the strength of the agreement term in the released code is enough" | at least 2 of the 3 `a2r_strong` models are one-sided |
+| C7, C8 | "applying the softmax twice is enough" | at least 2 of the 3 `a2r_weak` models are one-sided |
+| C4-C8 | "only the combination does it" | none of the three does it alone |
+| C4-C8 | "the stronger the agreement, the more models are one-sided" | the number does not fall from 0.1 over 1.6 to the original A2R, and the last has at least 2 of 3 |
+
+### C1-C3, judged by the rules of 2026-12-26
+
+| Rule fixed before the runs | Result |
+| --- | --- |
+| none of the 3 A2R models one-sided: title, abstract and claims change | **0 of 3**, so they change |
+| the loss explains the gap to the published numbers if A2R reaches 25.6 and noise injection 31.3 (single tokens) | A2R 29.4 (published 27.6), noise injection 28.2 (published 33.3): **no**, only the plain method is reproduced |
+| the random-word test holds for new models if it is right for at least 5 of 6 | **6 of 6**. But none of the six is one-sided, so this only shows that there are no false alarms |
 
 ## Round 5 (planned 2026-12-24; done, v67-v75): a selector that already knows relevance; HateXplain trained to convergence
 
